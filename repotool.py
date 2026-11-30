@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from dataclasses import replace as _dc_replace
 from pathlib import Path, PurePosixPath
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 # --- Color rendering ------------------------------------------------------
