@@ -299,7 +299,9 @@ into the manifest pointing at the current HEAD. `branch` remains required.
 `reference = "<other-name>"` (optional) makes the initial clone of this repo
 share git objects with another repo in the same manifest via `git clone
 --reference`. Validated for existence, self-reference, and cycles at manifest
-load. `sync` clones the referenced repo first, then the referrer.
+load. `sync` clones the referenced repo first, then the referrer; an uncloned
+target is added to the run when the referrer needs cloning
+(`_add_reference_targets`).
 
 `submodules = true` (optional, default false) makes `sync` and `reset` align
 this child's git submodules after the checkout, via `git submodule sync
