@@ -1099,6 +1099,43 @@ def _compute_sync_waves(repos: tuple[Repo, ...]) -> list[list[Repo]]:
     return [[r for r in repos if wave_for[r.name] == w] for w in range(max_wave + 1)]
 
 
+class AddedReference(NamedTuple):
+    """A reference target pulled into a sync because `referrer` needs it."""
+    target: Repo
+    referrer: Repo
+
+
+def _add_reference_targets(
+    repos: tuple[Repo, ...], all_repos: tuple[Repo, ...], root: Path,
+) -> tuple[tuple[Repo, ...], list[AddedReference]]:
+    """Pull uncloned manifest `reference` targets into the sync set.
+
+    A repo about to be cloned with a manifest `reference` needs its target on
+    disk first (the clone uses strict `--reference`). When that target is
+    neither cloned nor in `repos`, add it so the wave ordering clones it
+    first, instead of failing the referrer with git's `reference repository
+    ... is not a local repository`. Applied transitively. Returns the widened
+    set (manifest order) and an AddedReference for each target added.
+    """
+    by_name = {r.name: r for r in all_repos}
+    wanted = {r.name for r in repos}
+    added: list[AddedReference] = []
+    pending = [r for r in repos if not (root / r.path).exists()]
+    while pending:
+        r = pending.pop(0)
+        if not r.reference or r.reference in wanted:
+            continue
+        target = by_name[r.reference]
+        if (root / target.path / ".git").exists():
+            continue
+        wanted.add(target.name)
+        added.append(AddedReference(target=target, referrer=r))
+        pending.append(target)
+    if not added:
+        return repos, added
+    return tuple(r for r in all_repos if r.name in wanted), added
+
+
 def sync(
     *,
     names: list[str] | None = None,
@@ -1122,13 +1159,18 @@ def sync(
         raise RepoToolError("--depth must be a positive integer")
     if depth is not None and reference is not None:
         raise RepoToolError("--depth and --reference are mutually exclusive")
-    if https:
-        repos = tuple(_dc_replace(r, url=_to_https(r.url)) for r in repos)
     if not repos:
         raise RepoToolError(
             f"no repos to sync — none of the {len(all_repos)} manifest entries "
             f"are cloned yet; pass --all to clone them"
         )
+    # The manifest `reference` is only used when neither --depth nor
+    # --reference overrides it (see `_sync_clone` / `ref_for`).
+    added_refs: list[AddedReference] = []
+    if depth is None and reference is None:
+        repos, added_refs = _add_reference_targets(repos, all_repos, root)
+    if https:
+        repos = tuple(_dc_replace(r, url=_to_https(r.url)) for r in repos)
     overrides = _collect_rev_overrides(
         all_repos, revs, os.environ.get(REV_OVERRIDE_ENV, ""),
         {r.name for r in repos},
@@ -1143,6 +1185,11 @@ def sync(
             f"pass --all to include){RESET}"
         )
     emit(f"{COLORS['bold']}Syncing {len(repos)} repo(s)…{RESET}{suffix}")
+    for added in added_refs:
+        emit(
+            f"{COLORS['dim']}also cloning {added.target.name} "
+            f"(reference of {added.referrer.name}){RESET}"
+        )
     if overrides:
         shown = ", ".join(
             f"{r.name}={_display_ref(overrides[r.name].ref)} ({overrides[r.name].source})"
@@ -1159,32 +1206,55 @@ def sync(
             return None
         return root / by_name[r.reference].path
 
+    def report(r: SyncResult) -> None:
+        results.append(r)
+        if r.verbose_log:
+            emit(f"{COLORS['bold']}{r.repo.name}:{RESET}")
+            for line in r.verbose_log:
+                emit(line)
+        color = "red" if not r.ok else ("yellow" if r.label == "switched" else "green")
+        emit(f"  {COLORS[color]}{r.repo.name:<{name_w}}{RESET}  {r.detail}")
+        if r.warning:
+            emit_warn(f"{r.repo.name}: {r.warning}")
+
+    def blocked_by_failed_reference(r: Repo) -> bool:
+        """A clone whose manifest `reference` target failed earlier would
+        only fail with git's opaque `not a local repository` error."""
+        return (
+            reference is None and depth is None and bool(r.reference)
+            and r.reference in failed_refs
+            and not (root / r.path).exists()
+        )
+
     results: list[SyncResult] = []
+    failed_refs: set[str] = set()
     interrupted = False
     waves = _compute_sync_waves(repos)
     for wave in waves:
         if interrupted:
             break
+        failed_refs = {r.repo.name for r in results if not r.ok}
+        runnable = []
+        for r in wave:
+            if blocked_by_failed_reference(r):
+                report(SyncResult(
+                    r, "failed",
+                    detail=f"not cloned: reference {r.reference!r} failed to sync",
+                    ok=False,
+                ))
+            else:
+                runnable.append(r)
         with ThreadPoolExecutor(max_workers=max(1, jobs)) as executor:
             futures = {
                 executor.submit(
                     _sync_one, r, root, name_w, verbose, ref_for(r), depth,
                     overrides.get(r.name),
                 ): r
-                for r in wave
+                for r in runnable
             }
             try:
                 for future in as_completed(futures):
-                    r = future.result()
-                    results.append(r)
-                    if r.verbose_log:
-                        emit(f"{COLORS['bold']}{r.repo.name}:{RESET}")
-                        for line in r.verbose_log:
-                            emit(line)
-                    color = "red" if not r.ok else ("yellow" if r.label == "switched" else "green")
-                    emit(f"  {COLORS[color]}{r.repo.name:<{name_w}}{RESET}  {r.detail}")
-                    if r.warning:
-                        emit_warn(f"{r.repo.name}: {r.warning}")
+                    report(future.result())
             except KeyboardInterrupt:
                 emit(f"{COLORS['yellow']}Interrupted. Waiting for in-flight git operations to finish...{RESET}", err=True)
                 executor.shutdown(cancel_futures=True)
