@@ -1217,20 +1217,45 @@ def sync(
 
 # --- Status --------------------------------------------------------------
 
-_StatusRow = tuple[str, str, str, str, str, str, str]
+class StatusRow(NamedTuple):
+    """One row of the `status` table, in column order."""
+    name: str
+    branch: str        # manifest branch
+    rev: str           # manifest rev
+    current: str       # HEAD, short SHA
+    vs_manifest: str   # HEAD vs manifest rev
+    vs_upstream: str   # HEAD vs origin/<branch>
+    status: str        # working-tree state, see _state_cell
 
 
-def _status_one(repo: Repo, root: Path) -> _StatusRow:
-    """Return one status row: (name, branch, rev, current, manifest, upstream, dirty)."""
+_STATUS_HEADERS = StatusRow(
+    name="Repository",
+    branch="Manifest\nBranch",
+    rev="Manifest\nRev",
+    current="Current\nRev",
+    vs_manifest="vs\nManifest",
+    vs_upstream="vs\nUpstream",
+    status="Status",
+)
+
+
+def _status_one(repo: Repo, root: Path) -> StatusRow:
+    """Return the status row for one manifest repo."""
     target = root / repo.path
     branch_cell = repo.branch
     rev_cell = _short(repo.rev) if repo.rev else f"{COLORS['dim']}(unpinned){RESET}"
     if not target.exists():
-        return (repo.name, branch_cell, rev_cell,
-                f"{COLORS['dim']}(not synced){RESET}", "-", "-", "-")
+        return StatusRow(
+            name=repo.name, branch=branch_cell, rev=rev_cell,
+            current=f"{COLORS['dim']}(not synced){RESET}",
+            vs_manifest="-", vs_upstream="-", status="-",
+        )
     if not (target / ".git").exists():
-        return (repo.name, branch_cell, rev_cell,
-                f"{COLORS['red']}(not a repo){RESET}", "-", "-", "-")
+        return StatusRow(
+            name=repo.name, branch=branch_cell, rev=rev_cell,
+            current=f"{COLORS['red']}(not a repo){RESET}",
+            vs_manifest="-", vs_upstream="-", status="-",
+        )
 
     head_sha = _safe_rev_parse(target, "HEAD")
     current = head_sha[:7] if head_sha else "?"
@@ -1241,7 +1266,11 @@ def _status_one(repo: Repo, root: Path) -> _StatusRow:
         manifest_cell = f"{COLORS['dim']}unpinned{RESET}"
     upstream = _upstream_status(target, repo, head_sha)
 
-    return (repo.name, branch_cell, rev_cell, current, manifest_cell, upstream, _state_cell(target))
+    return StatusRow(
+        name=repo.name, branch=branch_cell, rev=rev_cell, current=current,
+        vs_manifest=manifest_cell, vs_upstream=upstream,
+        status=_state_cell(target),
+    )
 
 
 def _has_local_only_branches(target: Path) -> bool:
@@ -1288,11 +1317,14 @@ def _state_cell(target: Path) -> str:
     return f"{COLORS['green']}clean{RESET}"
 
 
-def _status_meta(root: Path) -> _StatusRow:
+def _status_meta(root: Path) -> StatusRow:
     """Status row for the meta-repo itself (no manifest fields, no manifest/upstream)."""
     head_sha = _safe_rev_parse(root, "HEAD")
     current = head_sha[:7] if head_sha else "?"
-    return ("meta", "", "", current, "", "", _state_cell(root))
+    return StatusRow(
+        name="meta", branch="", rev="", current=current,
+        vs_manifest="", vs_upstream="", status=_state_cell(root),
+    )
 
 
 def _manifest_status(target: Path, rev: str, head_sha: str, name: str = "") -> str:
@@ -1375,22 +1407,11 @@ def status(*, names: list[str] | None = None) -> int:
     repos = _filter_repos(all_repos, names)
     focused = bool(names)
 
-    rows: list[_StatusRow] = []
+    rows: list[StatusRow] = []
     if not focused:
         rows.append(_status_meta(root))
     rows += [_status_one(r, root) for r in repos]
-    _render_table(
-        headers=[
-            "Repository",
-            "Manifest\nBranch",
-            "Manifest\nRev",
-            "Current\nRev",
-            "vs\nManifest",
-            "vs\nUpstream",
-            "Status",
-        ],
-        rows=rows,
-    )
+    _render_table(headers=list(_STATUS_HEADERS), rows=rows)
 
     if not focused:
         declared = {r.path for r in all_repos}
