@@ -388,6 +388,13 @@ are skipped too. Affects only the orphan walk; every other command ignores it.
   version when a tree is shared between interpreters, e.g.
   `REPOTOOL_VENV=.venv-3.14 just venv test`).
 
+## Versioning
+
+The version lives in `__version__` (`repotool.py`) and `version`
+(`pyproject.toml`), and they must match. Don't bump it as part of a change;
+it only moves at release time, and between releases it's a `.dev0`
+development version. See "Versioning" in `CONTRIBUTING.md`.
+
 ## Documentation
 
 `README.md` is a short overview meant to be read top to bottom; keep it that
