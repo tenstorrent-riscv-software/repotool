@@ -65,6 +65,41 @@ the scope is the command or area changed, for example
 `sync: Fetch a missing pinned rev by name`. Use the body to explain why the
 change is needed, not just what it does.
 
+### Versioning
+
+repotool follows [Semantic Versioning](https://semver.org). The version is
+recorded in two places that must match: `__version__` in `repotool.py`, which
+`rt --version` prints, and `version` in `pyproject.toml`, which packaging tools
+report. Pull requests don't change it; the version only changes when a release
+is made.
+
+Between releases the version is a development version: the next patch release
+with a `.dev0` suffix, e.g. `0.2.1.dev0` after `0.2.0`. The commit that
+copies `repotool.py` into another repository should name the repotool commit
+it came from, but `rt --version` is what users see. If unreleased code
+reported the last release's version, `rt --version` couldn't tell a copy
+taken from `main` apart from the release. Under
+[PEP 440](https://peps.python.org/pep-0440/) a development version sorts after
+the previous release and before the next one (`0.2.0 < 0.2.1.dev0 < 0.2.1`).
+The suffix is written `.dev0` rather than `.dev` because packaging tools
+normalize `.dev` to `.dev0`; writing the normalized form keeps `rt --version`
+and `pip show` identical.
+
+The development version is only a guess at the next release. It doesn't
+commit the project to a patch release: if the changes warrant one, the next
+release can be `0.3.0` instead.
+
+To make a release:
+
+1. Choose the version from the changes since the last release tag: a patch
+   release for bug fixes only, a minor release for new features or behaviour
+   changes. Before 1.0, a minor release may also include incompatible changes.
+2. Set both version strings to the release version and commit, e.g.
+   `repotool: Bump version to 0.2.1`.
+3. Tag that commit with an annotated tag, `git tag -a v0.2.1`.
+4. Set both version strings to the next patch release's development version
+   and commit, e.g. `repotool: Bump version to 0.2.2.dev0`.
+
 ### Coding agents
 
 repotool is developed with the help of large language model (LLM) coding
