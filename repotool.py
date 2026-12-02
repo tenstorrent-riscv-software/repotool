@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from dataclasses import replace as _dc_replace
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 __version__ = "0.2.1.dev0"
 
@@ -852,11 +853,18 @@ class RevOverride:
     source: str  # where it came from: "--rev" or "RT_REVS"
 
 
-def _parse_rev_entries(texts: Sequence[str], source: str) -> list[tuple[str, str]]:
+class RevEntry(NamedTuple):
+    """One parsed `NAME=REF` rev override entry, not yet resolved against
+    the manifest."""
+    name: str
+    ref: str
+
+
+def _parse_rev_entries(texts: Sequence[str], source: str) -> list[RevEntry]:
     """Split `NAME=REF` entries out of `texts`. Each text may hold several
     entries separated by whitespace and/or commas. Validates syntax only; the
     names are resolved against the manifest by the caller."""
-    entries: list[tuple[str, str]] = []
+    entries: list[RevEntry] = []
     for text in texts:
         for item in re.split(r"[\s,]+", text.strip()):
             if not item:
@@ -876,7 +884,7 @@ def _parse_rev_entries(texts: Sequence[str], source: str) -> list[tuple[str, str
                     f"abbreviated SHA; give the full 40-character SHA (remotes "
                     f"can't resolve short SHAs)"
                 )
-            entries.append((name, ref))
+            entries.append(RevEntry(name=name, ref=ref))
     return entries
 
 
@@ -1426,7 +1434,13 @@ def _reset_one(
     return result
 
 
-def _submodules_ahead(target: Path, target_sha: str) -> list[tuple[str, int]]:
+class SubmoduleAhead(NamedTuple):
+    """A submodule with `commits` local commits not on its pinned SHA."""
+    path: str
+    commits: int
+
+
+def _submodules_ahead(target: Path, target_sha: str) -> list[SubmoduleAhead]:
     """For each initialized submodule, count commits on its current HEAD that
     aren't reachable from the SHA the target superproject commit (`target_sha`)
     pins for it. A forced `submodule update` would orphan those commits, so
@@ -1438,7 +1452,7 @@ def _submodules_ahead(target: Path, target_sha: str) -> list[tuple[str, int]]:
     res = _run_git(["submodule", "status"], cwd=target)
     if res.returncode != 0:
         return []
-    ahead: list[tuple[str, int]] = []
+    ahead: list[SubmoduleAhead] = []
     for line in res.stdout.splitlines():
         # Status char: ' ' in sync, '+' checked-out differs, 'U' conflicts,
         # '-' not initialized (nothing local to lose — skip).
@@ -1464,7 +1478,7 @@ def _submodules_ahead(target: Path, target_sha: str) -> list[tuple[str, int]]:
         except ValueError:
             continue
         if n > 0:
-            ahead.append((subpath, n))
+            ahead.append(SubmoduleAhead(path=subpath, commits=n))
     return ahead
 
 
@@ -1543,7 +1557,7 @@ def _reset_one_inner(repo: Repo, root: Path, force: bool) -> ResetResult:
         if repo.submodules:
             sub_ahead = _submodules_ahead(target, target_sha)
             if sub_ahead:
-                listed = ", ".join(f"{p} (+{n})" for p, n in sub_ahead)
+                listed = ", ".join(f"{s.path} (+{s.commits})" for s in sub_ahead)
                 return ResetResult(
                     repo, "skipped",
                     detail=f"submodule(s) have commits not on the pinned rev: "
@@ -2226,6 +2240,12 @@ _UNPINNED_NOTE = "no manifest rev pinned; log unavailable"
 _ADVANCE_GUARD_REASONS = frozenset({"ahead", "local-branch-ahead"})
 
 
+class CommitEntry(NamedTuple):
+    """One line of a commit log: full SHA and subject."""
+    sha: str
+    subject: str
+
+
 @dataclass
 class BumpResult:
     repo: Repo
@@ -2236,7 +2256,7 @@ class BumpResult:
     old_sha: str = ""   # ... resolved, when it resolves locally
     new_rev: str = ""   # origin/<branch> tip
     count: int | None = None
-    log: list[tuple[str, str]] = field(default_factory=list)
+    log: list[CommitEntry] = field(default_factory=list)
     truncated: int = 0
     note: str = ""
     verbose_log: list[str] = field(default_factory=list)
@@ -2259,7 +2279,7 @@ def _resolve_pin(target: Path, rev: str) -> str:
 
 def _commit_log(
     target: Path, old_sha: str, new_sha: str, limit: int,
-) -> tuple[list[tuple[str, str]], int, int | None]:
+) -> tuple[list[CommitEntry], int, int | None]:
     """(log entries, commits not listed, total count) for `old_sha..new_sha`.
     `limit` 0 means unlimited. Count is None when git can't produce it."""
     rng = f"{old_sha}..{new_sha}"
@@ -2276,13 +2296,13 @@ def _commit_log(
         args.append(f"--max-count={limit}")
     args.append(rng)
     res = _run_git(args, cwd=target)
-    entries: list[tuple[str, str]] = []
+    entries: list[CommitEntry] = []
     if res.returncode == 0:
         for line in res.stdout.splitlines():
             if not line:
                 continue
             sha, _, subject = line.partition("\t")
-            entries.append((sha, subject))
+            entries.append(CommitEntry(sha=sha, subject=subject))
     truncated = max(0, (count if count is not None else len(entries)) - len(entries))
     return entries, truncated, count
 
@@ -2369,7 +2389,7 @@ def _bump_one_inner(
     if old_sha and old_sha == tip:
         label = "up-to-date"
         count: int | None = 0
-        log: list[tuple[str, str]] = []
+        log: list[CommitEntry] = []
         truncated = 0
     else:
         label = "updated"
@@ -2423,8 +2443,8 @@ def _emit_bump(r: BumpResult, name_w: int, *, dry_run: bool) -> None:
     emit(f"  {COLORS[color]}{r.repo.name:<{name_w}}{RESET}  {_bump_row(r, dry_run=dry_run)}")
     if r.note:
         emit(f"      {COLORS['dim']}{r.note}{RESET}")
-    for sha, subject in r.log:
-        emit(f"      {sha[:7]}  {subject}")
+    for e in r.log:
+        emit(f"      {e.sha[:7]}  {e.subject}")
     if r.truncated:
         emit(f"      {COLORS['dim']}… and {r.truncated} more{RESET}")
 
@@ -2452,7 +2472,7 @@ def _bump_json(
                     "detail": r.detail or None,
                     "note": r.note or None,
                     "truncated": r.truncated,
-                    "log": [{"sha": sha, "subject": subject} for sha, subject in r.log],
+                    "log": [{"sha": e.sha, "subject": e.subject} for e in r.log],
                 }
                 for r in results
             ],
@@ -2774,7 +2794,7 @@ def _show_changes_one(repo: Repo, root: Path, name_w: int, shortlog: bool = Fals
         emit(f"  {label}  {COLORS['green']}in-sync at {head_sha[:7]}{RESET}")
         return
 
-    behind, ahead = _ahead_behind(target, rev_sha)
+    ahead, behind = _ahead_behind(target, rev_sha)
     parts = []
     if ahead:
         parts.append(f"{ahead} ahead")
@@ -2804,18 +2824,25 @@ def _show_changes_one(repo: Repo, root: Path, name_w: int, shortlog: bool = Fals
         emit(f"      {sign} {sha}  {COLORS['dim']}{author}{RESET}  {subject}")
 
 
-def _ahead_behind(target: Path, rev_sha: str) -> tuple[int, int]:
-    """(behind, ahead) commit counts of HEAD relative to `rev_sha`."""
+class AheadBehind(NamedTuple):
+    """Commit counts of HEAD relative to another rev."""
+    ahead: int
+    behind: int
+
+
+def _ahead_behind(target: Path, rev_sha: str) -> AheadBehind:
+    """Commit counts of HEAD relative to `rev_sha`; zero on any failure."""
     res = _run_git(
         ["rev-list", "--left-right", "--count", f"{rev_sha}...HEAD"], cwd=target,
     )
     if res.returncode != 0:
-        return (0, 0)
+        return AheadBehind(ahead=0, behind=0)
     try:
+        # --left-right prints the left side (<rev>, i.e. behind) first.
         behind, ahead = (int(n) for n in res.stdout.split())
     except ValueError:
-        return (0, 0)
-    return (behind, ahead)
+        return AheadBehind(ahead=0, behind=0)
+    return AheadBehind(ahead=ahead, behind=behind)
 
 
 def _emit_shortlog(target: Path, tag: str, rev_range: str, *, show_label: bool) -> None:
@@ -2997,7 +3024,13 @@ def _subparsers_action(
     raise RuntimeError("parser has no subparsers")
 
 
-def _manifest_repo_candidates(pos_words: list[str]) -> list[tuple[str, str]]:
+class Completion(NamedTuple):
+    """A completion candidate: the value, and help text ('' for none)."""
+    value: str
+    help: str = ""
+
+
+def _manifest_repo_candidates(pos_words: list[str]) -> list[Completion]:
     """Repo name and path candidates for completion; empty on any failure.
 
     Paths are accepted by `_filter_repos` as repo identifiers, so offer them
@@ -3009,31 +3042,30 @@ def _manifest_repo_candidates(pos_words: list[str]) -> list[tuple[str, str]]:
     except Exception:  # noqa: BLE001 - completion must never break the shell
         return []
     taken = {w.rstrip("/") for w in pos_words}
-    out: list[tuple[str, str]] = []
+    out: list[Completion] = []
     for r in repos:
         if r.name in taken or r.path in taken:
             continue
-        out.append((r.name, ""))
+        out.append(Completion(r.name))
         if r.path != r.name:
-            out.append((r.path, ""))
+            out.append(Completion(r.path))
     return out
 
 
-def _option_completions(p: argparse.ArgumentParser) -> list[tuple[str, str]]:
+def _option_completions(p: argparse.ArgumentParser) -> list[Completion]:
     return [
-        (s, a.help or "")
+        Completion(s, a.help or "")
         for a in p._actions
         if a.option_strings and a.help != argparse.SUPPRESS
         for s in a.option_strings
     ]
 
 
-def _completion_candidates(words: list[str]) -> tuple[list[tuple[str, str]], bool]:
+def _completion_candidates(words: list[str]) -> tuple[list[Completion], bool]:
     """Candidates for the last word in `words` (the program name excluded).
 
-    Returns (candidates, want_files): candidates as (value, help) pairs not
-    yet filtered by the current prefix; want_files asks the shell to complete
-    filenames instead.
+    Returns (candidates, want_files): candidates not yet filtered by the
+    current prefix; want_files asks the shell to complete filenames instead.
     """
     parser = _build_parser()
     sub = _subparsers_action(parser)
@@ -3050,7 +3082,8 @@ def _completion_candidates(words: list[str]) -> tuple[list[tuple[str, str]], boo
             id(sub.choices[ca.dest]): ca.help or "" for ca in sub._choices_actions
         }
         return [
-            (name, help_by_parser.get(id(sp), "")) for name, sp in sub.choices.items()
+            Completion(name, help_by_parser.get(id(sp), ""))
+            for name, sp in sub.choices.items()
         ], False
 
     sp = sub.choices[cmd]
@@ -3060,7 +3093,7 @@ def _completion_candidates(words: list[str]) -> tuple[list[tuple[str, str]], boo
     prev = options.get(prior[-1])
     if prev is not None and prev.nargs != 0:
         if prev.choices is not None:
-            return [(str(c), "") for c in prev.choices], False
+            return [Completion(str(c)) for c in prev.choices], False
         if prev.metavar == "PATH":
             return [], True
         return [], False  # e.g. --jobs N: nothing sensible to offer
@@ -3088,7 +3121,7 @@ def _completion_candidates(words: list[str]) -> tuple[list[tuple[str, str]], boo
     if action.choices is not None:
         if pos_words:  # single-value positional already supplied
             return [], False
-        return [(str(c), "") for c in action.choices], False
+        return [Completion(str(c)) for c in action.choices], False
     if action.dest == "names":
         return _manifest_repo_candidates(pos_words), False
     return [], False
@@ -3104,9 +3137,9 @@ def _complete(argv: list[str]) -> int:
         candidates, want_files = _completion_candidates(words)
     except Exception:  # noqa: BLE001 - completion must never break the shell
         return 0
-    for value, help_text in candidates:
-        if value.startswith(words[-1]):
-            emit(f"{value}\t{help_text}" if help_text else value)
+    for c in candidates:
+        if c.value.startswith(words[-1]):
+            emit(f"{c.value}\t{c.help}" if c.help else c.value)
     if want_files:
         emit(":file")
     return 0
