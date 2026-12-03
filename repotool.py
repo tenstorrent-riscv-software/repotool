@@ -558,19 +558,30 @@ def _sync_one(
     return result
 
 
-def _fetch_missing_rev(target: Path, rev: str) -> bool:
+def _fetch_missing_rev(repo: Repo, target: Path, depth: int | None) -> bool:
     """Checking out the pinned `rev` failed because the object isn't present
-    locally — common with `--depth` (the SHA sits outside the shallow window),
-    or after an upstream rebase moved it deeper in history. Fetch the rev
-    directly by name: git delivers it as long as it is still reachable from
+    locally — common with `--depth` (the SHA or tag sits outside the shallow
+    window), or after an upstream rebase moved it deeper in history. Fetch the
+    rev directly by name: git delivers it as long as it is still reachable from
     *some* ref on the server (the same branch deeper down, or a different
     branch/tag it was rebased onto), even into a shallow clone. Returns True
     if the rev is now checked out. Returns False when the object is genuinely
     gone (unreachable from every remote ref — a rebase/force-push orphaned it),
-    which no fetch can recover."""
-    if _run_git(["fetch", "origin", rev], cwd=target).returncode != 0:
+    which no fetch can recover.
+
+    The fetch keeps a shallow clone at the run's `--depth`; without it, git
+    would pull the rev's entire history. A fetch by name only records
+    FETCH_HEAD (no tag or branch ref is created), so check that out, detached,
+    rather than the rev's name."""
+    rev = repo.rev
+    fetch = _fetch_args(repo, depth=_shallow_depth(target, depth), ref=rev)
+    if _run_git(fetch, cwd=target).returncode != 0:
         return False
-    return _run_git(["checkout", rev], cwd=target).returncode == 0
+    if _run_git(["checkout", "--detach", "FETCH_HEAD"], cwd=target).returncode != 0:
+        return False
+    if _FULL_SHA_RE.match(rev):
+        return _safe_rev_parse(target, "HEAD") == rev.lower()
+    return True
 
 
 def _rebased_away_detail(rev: str) -> str:
@@ -579,18 +590,40 @@ def _rebased_away_detail(rev: str) -> str:
             f"'rt snapshot' or pin a current rev")
 
 
-def _fetch_args(repo: Repo) -> list[str]:
-    """The superproject `git fetch origin` args. For a submodule-bearing repo,
-    add `--no-recurse-submodules`: git's default on-demand recursion would try
-    to fetch newly-referenced submodule commits *during this fetch*, using the
-    submodule's currently-configured (possibly stale) URL — which fails when an
-    incoming commit repoints the submodule at a new remote. Submodule fetching
-    is instead left to `_update_submodules`, which runs `submodule sync` first
-    so it uses the corrected URL."""
-    args = ["fetch", "origin"]
+def _fetch_args(
+    repo: Repo, *, depth: int | None = None, ref: str | None = None,
+) -> list[str]:
+    """The superproject `git fetch [--depth N] origin [<ref>]` args. For a
+    submodule-bearing repo, add `--no-recurse-submodules`: git's default
+    on-demand recursion would try to fetch newly-referenced submodule commits
+    *during this fetch*, using the submodule's currently-configured (possibly
+    stale) URL — which fails when an incoming commit repoints the submodule at
+    a new remote. Submodule fetching is instead left to `_update_submodules`,
+    which runs `submodule sync` first so it uses the corrected URL.
+
+    Callers pass `depth` only for a clone that's already shallow (see
+    `_shallow_depth`)."""
+    args = ["fetch"]
     if repo.submodules:
         args.append("--no-recurse-submodules")
+    if depth is not None:
+        args += ["--depth", str(depth)]
+    args.append("origin")
+    if ref is not None:
+        args.append(ref)
     return args
+
+
+def _shallow_depth(target: Path, depth: int | None) -> int | None:
+    """The `--depth` to fetch with in an existing clone: the run's `--depth`
+    if the clone is already shallow, else None. A plain fetch into a shallow
+    clone can pull far more history than the run asked for, so keep it to the
+    run's depth. Only for a clone that's already shallow: like the clone
+    itself, --depth must never truncate the history of an existing full
+    clone."""
+    if depth is not None and _is_shallow(target):
+        return depth
+    return None
 
 
 def _update_submodules(target: Path, *, depth: int | None = None, force: bool = False) -> None:
@@ -622,14 +655,17 @@ def _sync_clone(
 ) -> SyncResult:
     target.parent.mkdir(parents=True, exist_ok=True)
     clone_args: list[str] = ["clone"]
+    clone_branch = repo.branch
     if depth is not None:
+        clone_branch = _shallow_clone_branch(repo, override)
         # Shallow clones and --reference / alternates are mutually
         # antagonistic (alternates undermine the point of shallow). When
         # --depth is in effect, ignore both manifest references and
-        # peer auto-discovery. Also pin the clone to `repo.branch`: a
-        # plain shallow clone fetches only the default branch's history,
-        # so a pinned `rev` on any other branch would be unreachable.
-        clone_args += ["--depth", str(depth), "--branch", repo.branch]
+        # peer auto-discovery. Also pass --branch: a plain shallow clone
+        # fetches only the default branch's history, so a pinned `rev` on
+        # any other branch would be unreachable. That's `repo.branch`, or
+        # the rev itself when it's a tag (see _shallow_clone_branch).
+        clone_args += ["--depth", str(depth), "--branch", clone_branch]
     elif reference is not None:
         # User-supplied reference. Use strict --reference so the clone fails
         # loudly if the path isn't a valid repo.
@@ -643,6 +679,8 @@ def _sync_clone(
         _check_git(clone_args)
     except GitError as e:
         return SyncResult(repo, "failed", detail=f"clone: {e.error_line}", ok=False)
+    if clone_branch != repo.branch:
+        _fetch_branch_tip(repo, target, depth)
     if override is not None:
         fail = _checkout_override(repo, target, override, depth)
         if fail:
@@ -654,7 +692,7 @@ def _sync_clone(
         except GitError as e:
             # The rev isn't in what we cloned. With --depth the pinned SHA can
             # sit outside the shallow window; try to fetch it directly first.
-            if not (repo.rev and _fetch_missing_rev(target, repo.rev)):
+            if not (repo.rev and _fetch_missing_rev(repo, target, depth)):
                 detail = (_rebased_away_detail(repo.rev) if repo.rev
                           else f"clone OK; checkout {checkout_ref}: {e.error_line}")
                 return SyncResult(repo, "failed", detail=detail, ok=False)
@@ -678,6 +716,42 @@ def _sync_clone(
         head = _safe_rev_parse(target, "HEAD")
         detail = f"cloned @ {head[:7] if head else '?'} ({repo.branch}, unpinned)"
     return SyncResult(repo, "cloned", detail=detail)
+
+
+def _shallow_clone_branch(repo: Repo, override: RevOverride | None) -> str:
+    """The `--branch` for a `--depth` clone of `repo`.
+
+    Normally `repo.branch`. But when the pinned `rev` is a tag (or a branch
+    other than `repo.branch`), a shallow clone of `repo.branch` holds only
+    that branch's tip: the tag isn't fetched, and the pinned commit usually
+    sits below the shallow window. `git clone --branch` accepts tags, so
+    clone the rev itself instead — the clone then holds exactly the pinned
+    commit. One `ls-remote` decides whether the remote has a tag or branch of
+    that name; for a SHA rev (which `--branch` can't take), or when the
+    lookup fails, fall back to `repo.branch` and let the checkout fallback
+    fetch the rev. An override is fetched separately (`_checkout_override`),
+    so it doesn't affect the clone."""
+    rev = repo.rev
+    if override is not None or not rev or rev == repo.branch or _FULL_SHA_RE.match(rev):
+        return repo.branch
+    res = _run_git(
+        ["ls-remote", "--exit-code", repo.url, f"refs/tags/{rev}", f"refs/heads/{rev}"],
+    )
+    return rev if res.returncode == 0 else repo.branch
+
+
+def _fetch_branch_tip(repo: Repo, target: Path, depth: int | None) -> None:
+    """Fetch origin/<repo.branch> into a `--depth` clone of another ref.
+
+    A clone of `--branch <rev>` (see `_shallow_clone_branch`) is single-branch
+    and has no origin/<repo.branch>, so `_attach_to_branch_if_at_tip` can't
+    tell that a tag pinned at the branch tip is at the tip, and the first sync
+    would leave HEAD detached where a full clone attaches it. Track the
+    branch and fetch its tip at the run's depth; that's the state a re-sync
+    reaches anyway. Best effort: on failure the clone is still usable, just
+    detached, and the next sync's fetch tries again."""
+    _ensure_branch_tracked(target, repo.branch)
+    _run_git(_fetch_args(repo, depth=depth, ref=repo.branch), cwd=target)
 
 
 def _ensure_branch_tracked(target: Path, branch: str) -> None:
@@ -727,7 +801,7 @@ def _sync_existing(
 
     _ensure_branch_tracked(target, repo.branch)
     try:
-        _check_git(_fetch_args(repo), cwd=target)
+        _check_git(_fetch_args(repo, depth=_shallow_depth(target, depth)), cwd=target)
     except GitError as e:
         return SyncResult(repo, "failed", detail=f"fetch: {e.error_line}",
                           warning=warning, ok=False)
@@ -742,7 +816,7 @@ def _sync_existing(
         except GitError as e:
             # An upstream rebase can move the pinned SHA out of the fetched
             # history; try to fetch it directly before failing.
-            if not (repo.rev and _fetch_missing_rev(target, repo.rev)):
+            if not (repo.rev and _fetch_missing_rev(repo, target, depth)):
                 detail = (_rebased_away_detail(repo.rev) if repo.rev
                           else f"checkout {checkout_ref}: {e.error_line}")
                 return SyncResult(repo, "failed", detail=detail,
@@ -957,18 +1031,8 @@ def _checkout_override(
     name existing. HEAD is left detached: an override is ephemeral, so this
     never creates or attaches a local branch."""
     ref = override.ref
-    args = ["fetch"]
-    if repo.submodules:
-        args.append("--no-recurse-submodules")
-    if depth is not None and _is_shallow(target):
-        # A plain fetch into a shallow clone can pull far more history than
-        # the run asked for; keep it to the same depth as the clone. Only for
-        # a clone that's already shallow: like the clone itself, --depth must
-        # never truncate the history of an existing full clone.
-        args += ["--depth", str(depth)]
-    args += ["origin", ref]
     try:
-        _check_git(args, cwd=target)
+        _check_git(_fetch_args(repo, depth=_shallow_depth(target, depth), ref=ref), cwd=target)
     except GitError as e:
         return f"fetch override {ref}: {_strip_fatal(e.error_line)}"
     try:
@@ -2999,8 +3063,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_sync.add_argument("-v", "--verbose", action="store_true", help="print full git output per repo")
     sp_sync.add_argument("--reference", metavar="PATH", help="pass --reference PATH to git clone (single-repo sync only)")
     sp_sync.add_argument("--depth", type=int, metavar="N",
-                         help="pass --depth N to git clone for shallow clones "
-                              "(CI use; first-clone only, disables --reference / alternates)")
+                         help="pass --depth N to git clone for shallow clones, and keep "
+                              "already-shallow clones at that depth (CI use; never truncates "
+                              "a full clone; disables --reference / alternates)")
     sp_sync.add_argument("--https", action="store_true",
                          help="rewrite all repo URLs to https:// (CI use when SSH keys aren't installed)")
     sp_sync.add_argument("--rev", action="append", default=[], metavar="NAME=REF",
