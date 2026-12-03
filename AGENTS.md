@@ -52,7 +52,12 @@ forms.
   message when the filtered set would be empty (e.g. fresh checkout, no
   `--all`). Parallelized via `ThreadPoolExecutor`. CI-oriented flags: `--depth
   N` passes through to `git clone --depth N` (also adds `--branch <repo.branch>`
-  so non-default-branch revs resolve) — first-clone only, suppresses manifest
+  so non-default-branch revs resolve, or `--branch <rev>` when `rev` is a tag or
+  another branch on the remote, one `ls-remote` decides — see
+  `_shallow_clone_branch`, after which `_fetch_branch_tip` fetches
+  `origin/<branch>` at the same depth so a pin at the tip still attaches); on an already-shallow clone the fetches (main fetch,
+  missing-rev fetch, override fetch) also take `--depth N` (`_shallow_depth`),
+  but a full clone is never truncated; it suppresses manifest
   `reference` and peer auto-discovery for that run; `--https` rewrites all repo
   URLs to `https://` in memory for the run (manifest on disk is untouched).
   **Rev overrides:** `--rev NAME=REF` (repeatable) and the `RT_REVS` env var
@@ -71,9 +76,12 @@ forms.
   `overrides:` line and
   `(override)` in their detail. When the pinned `rev` isn't in what was cloned
   (the SHA sits below a `--depth` window, or an upstream rebase moved it
-  deeper), the failed checkout triggers a targeted `git fetch origin <rev>` +
-  re-checkout — this recovers any rev still reachable from *some* remote ref
-  without deepening the whole history. If that fetch also fails (the rev is
+  deeper), the failed checkout triggers a targeted `git fetch [--depth N]
+  origin <rev>` (`--depth` per `_shallow_depth`) + `checkout --detach
+  FETCH_HEAD` (a fetch by name creates no tag/branch ref, so checking out the
+  rev's name would fail; full SHAs are verified) — this recovers any rev still
+  reachable from *some* remote ref without deepening the whole history. If
+  that fetch also fails (the rev is
   unreachable from every ref — a rebase/force-push orphaned and GC'd it), sync
   fails with a `rev <sha> not found on origin … likely rebased away; update the
   manifest` diagnosis instead of a raw checkout error. **Single-branch refspec
