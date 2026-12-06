@@ -321,6 +321,7 @@ $ rt bump --json --log-limit 1 linux | jq
     {
       "name": "linux",
       "path": "linux",
+      "manifest": ".repotool/linux.toml",
       "branch": "master",
       "status": "updated",
       "old": "0c986d800710e5fe667ac24ad522cfb7f9ef64d2",
@@ -338,6 +339,12 @@ $ rt bump --json --log-limit 1 linux | jq
 }
 ```
 
+- `manifest` — the manifest file the repo's `[[repo]]` entry lives in, as a
+  path relative to the meta-repo root (`.repotool.toml` or a
+  `.repotool/*.toml` file); that's the file bump rewrites for it. It's present
+  for every `status`, so the file was changed only when `status` is `updated`
+  and `dry_run` is false; under `--dry-run` it's the file that would be
+  rewritten.
 - `status` — `updated` | `up-to-date` | `diverged` | `skipped` | `failed`.
 - `old` — the manifest `rev` as written (may be a tag or branch name); `old_sha`
   is it resolved, or `null` when it couldn't be. `new` is always a 40-hex SHA
