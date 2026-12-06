@@ -462,7 +462,7 @@ def test_bump_negative_log_limit_errors(meta_repo, make_remote):
 # --- JSON contract -------------------------------------------------------
 
 _REPO_KEYS = {
-    "name", "path", "branch", "status", "old", "old_sha", "new", "count",
+    "name", "path", "manifest", "branch", "status", "old", "old_sha", "new", "count",
     "detail", "note", "truncated", "log",
 }
 

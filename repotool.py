@@ -2138,6 +2138,14 @@ def _rewrite_manifest_keys(
     manifest_path.write_text("".join(out))
 
 
+def _manifest_file(repo: Repo) -> str:
+    """The manifest file holding `repo`'s [[repo]] entry, as a POSIX path
+    relative to the meta-repo root. `load_manifest` always sets
+    `Repo.source`; a Repo built without one is taken to come from
+    `.repotool.toml`."""
+    return repo.source or MANIFEST_NAME
+
+
 def _apply_manifest_updates(
     root: Path, all_repos: tuple[Repo, ...], updates_by_name: dict[str, dict[str, str]],
 ) -> int:
@@ -2150,7 +2158,7 @@ def _apply_manifest_updates(
     per_source: dict[str, dict[int, dict[str, str]]] = {}
     seen_in_source: dict[str, int] = {}
     for repo in all_repos:
-        source = repo.source or MANIFEST_NAME
+        source = _manifest_file(repo)
         index = seen_in_source.get(source, 0)
         seen_in_source[source] = index + 1
         changes = updates_by_name.get(repo.name)
@@ -2484,6 +2492,7 @@ def _bump_json(
                 {
                     "name": r.repo.name,
                     "path": r.repo.path,
+                    "manifest": _manifest_file(r.repo),
                     "branch": r.repo.branch,
                     "status": r.label,
                     "old": r.old_rev or None,
