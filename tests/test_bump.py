@@ -21,8 +21,10 @@ def chdir_to_meta(meta_repo, monkeypatch):
     monkeypatch.chdir(meta_repo)
 
 
-def _write_manifest(meta_repo: Path, repos: list) -> None:
-    """3-tuple (name, url, path) leaves the entry unpinned; 4-tuple adds a rev
+def _write_manifest(meta_repo: Path, repos: list, file: str = ".repotool.toml") -> None:
+    """Write `repos` as [[repo]] blocks to `file` under the meta-repo.
+
+    3-tuple (name, url, path) leaves the entry unpinned; 4-tuple adds a rev
     (branch defaults to "main"); 5-tuple is (name, url, path, branch, rev)."""
     parts: list[str] = []
     for entry in repos:
@@ -40,7 +42,8 @@ def _write_manifest(meta_repo: Path, repos: list) -> None:
         if rev is not None:
             block += f'rev = "{rev}"\n'
         parts.append(block)
-    (meta_repo / ".repotool.toml").write_text("".join(parts))
+    (meta_repo / file).parent.mkdir(parents=True, exist_ok=True)
+    (meta_repo / file).write_text("".join(parts))
 
 
 def _manifest_rev(meta_repo: Path, name: str) -> str | None:
@@ -495,6 +498,7 @@ def test_bump_json_contract(meta_repo, make_remote, advance_remote, capsys):
     rec_a = _repo_record(doc, "a")
     assert rec_a["status"] == "updated"
     assert rec_a["path"] == "a"
+    assert rec_a["manifest"] == ".repotool.toml"
     assert rec_a["branch"] == "main"
     assert rec_a["new"] == tip_a
     assert rec_a["old"] == rec_a["old_sha"] != tip_a
@@ -504,6 +508,7 @@ def test_bump_json_contract(meta_repo, make_remote, advance_remote, capsys):
 
     rec_b = _repo_record(doc, "b")
     assert rec_b["status"] == "skipped"
+    assert rec_b["manifest"] == ".repotool.toml"  # present for every status
     assert rec_b["detail"] == "dirty working tree"
     assert rec_b["new"] is None
     assert rec_b["count"] is None
@@ -521,9 +526,67 @@ def test_bump_json_up_to_date_record(meta_repo, make_remote, capsys):
     assert rc == 0
     rec = _repo_record(doc, "ext")
     assert rec["status"] == "up-to-date"
+    assert rec["manifest"] == ".repotool.toml"
     assert rec["old"] == rec["new"] == pinned
     assert rec["count"] == 0
     assert rec["log"] == []
+
+
+def _split_manifest_bump(meta_repo, make_remote, advance_remote, layout, capsys, **kwargs):
+    """Sync repos a, b and c with their entries spread over the files in
+    `layout` ({file: [names]}), pin them, advance every remote, and run
+    `bump --json`. Returns (document, {name: new tip})."""
+    bares = {n: make_remote(n) for names in layout.values() for n in names}
+    for file, names in layout.items():
+        _write_manifest(meta_repo, [(n, str(bares[n]), n) for n in names], file)
+    assert sync(jobs=2, include_missing=True) == 0
+    for file, names in layout.items():
+        _write_manifest(
+            meta_repo, [(n, str(bares[n]), n, _head(meta_repo / n)) for n in names], file,
+        )
+    # A distinct message per repo: identical commits made within the same
+    # second would give every remote the same tip SHA.
+    tips = {n: advance_remote(b, f"advance-{n}") for n, b in bares.items()}
+    rc, doc = _run_json(capsys, jobs=2, **kwargs)
+    assert rc == 0
+    return doc, tips
+
+
+def test_bump_json_manifest_per_file(meta_repo, make_remote, advance_remote, capsys):
+    """With .repotool/*.toml, each repo reports the file its entry is in,
+    relative to the meta-repo root, and that's the file bump rewrote. One
+    file can hold several repos, so the name isn't derived from the repo."""
+    layout = {".repotool/a.toml": ["a"], ".repotool/others.toml": ["b", "c"]}
+    doc, tips = _split_manifest_bump(meta_repo, make_remote, advance_remote, layout, capsys)
+    assert doc["manifest_updated"] == 3
+    for file, names in layout.items():
+        for n in names:
+            rec = _repo_record(doc, n)
+            assert rec["status"] == "updated"
+            assert rec["manifest"] == file
+            assert tips[n] in (meta_repo / file).read_text()
+
+
+def test_bump_json_manifest_mixed_layout(meta_repo, make_remote, advance_remote, capsys):
+    """.repotool.toml alongside .repotool/*.toml."""
+    layout = {".repotool.toml": ["a"], ".repotool/b.toml": ["b"]}
+    doc, tips = _split_manifest_bump(meta_repo, make_remote, advance_remote, layout, capsys)
+    assert _repo_record(doc, "a")["manifest"] == ".repotool.toml"
+    assert _repo_record(doc, "b")["manifest"] == ".repotool/b.toml"
+    assert tips["b"] in (meta_repo / ".repotool/b.toml").read_text()
+    assert tips["b"] not in (meta_repo / ".repotool.toml").read_text()
+
+
+def test_bump_json_manifest_under_dry_run(meta_repo, make_remote, advance_remote, capsys):
+    """Under --dry-run, `manifest` is the file that would be rewritten."""
+    layout = {".repotool/b.toml": ["b"]}
+    doc, tips = _split_manifest_bump(
+        meta_repo, make_remote, advance_remote, layout, capsys, dry_run=True,
+    )
+    rec = _repo_record(doc, "b")
+    assert rec["status"] == "updated"
+    assert rec["manifest"] == ".repotool/b.toml"
+    assert tips["b"] not in (meta_repo / ".repotool/b.toml").read_text()
 
 
 def test_bump_json_with_verbose_is_a_usage_error(meta_repo, make_remote):
