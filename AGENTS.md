@@ -52,7 +52,12 @@ forms.
   message when the filtered set would be empty (e.g. fresh checkout, no
   `--all`). Parallelized via `ThreadPoolExecutor`. CI-oriented flags: `--depth
   N` passes through to `git clone --depth N` (also adds `--branch <repo.branch>`
-  so non-default-branch revs resolve) — first-clone only, suppresses manifest
+  so non-default-branch revs resolve, or `--branch <rev>` when `rev` is a tag or
+  another branch on the remote, one `ls-remote` decides — see
+  `_shallow_clone_branch`, after which `_fetch_branch_tip` fetches
+  `origin/<branch>` at the same depth so a pin at the tip still attaches); on an already-shallow clone the fetches (main fetch,
+  missing-rev fetch, override fetch) also take `--depth N` (`_shallow_depth`),
+  but a full clone is never truncated; it suppresses manifest
   `reference` and peer auto-discovery for that run; `--https` rewrites all repo
   URLs to `https://` in memory for the run (manifest on disk is untouched).
   **Rev overrides:** `--rev NAME=REF` (repeatable) and the `RT_REVS` env var
@@ -71,9 +76,12 @@ forms.
   `overrides:` line and
   `(override)` in their detail. When the pinned `rev` isn't in what was cloned
   (the SHA sits below a `--depth` window, or an upstream rebase moved it
-  deeper), the failed checkout triggers a targeted `git fetch origin <rev>` +
-  re-checkout — this recovers any rev still reachable from *some* remote ref
-  without deepening the whole history. If that fetch also fails (the rev is
+  deeper), the failed checkout triggers a targeted `git fetch [--depth N]
+  origin <rev>` (`--depth` per `_shallow_depth`) + `checkout --detach
+  FETCH_HEAD` (a fetch by name creates no tag/branch ref, so checking out the
+  rev's name would fail; full SHAs are verified) — this recovers any rev still
+  reachable from *some* remote ref without deepening the whole history. If
+  that fetch also fails (the rev is
   unreachable from every ref — a rebase/force-push orphaned and GC'd it), sync
   fails with a `rev <sha> not found on origin … likely rebased away; update the
   manifest` diagnosis instead of a raw checkout error. **Single-branch refspec
@@ -154,7 +162,9 @@ forms.
   `snapshot`), once, on the main thread after the pool joins. `-n/--dry-run`
   reports without touching clone or manifest; `--json` emits a single document
   (`{dry_run, manifest_updated, repos:[…]}`, repos in manifest order, keys
-  always present, absent values `null`) that **is a compatibility surface parsed
+  always present, absent values `null`; each repo's `manifest` key names the
+  file its entry lives in, via `_manifest_file`, the same lookup the rewrite
+  uses) that **is a compatibility surface parsed
   by CI** — **additive changes only** (new keys), and there is intentionally
   **no `format`/version field**: a marker only buys detection rather than
   migration, and buys nothing when the consumer vendors `repotool.py` next to
@@ -297,7 +307,9 @@ into the manifest pointing at the current HEAD. `branch` remains required.
 `reference = "<other-name>"` (optional) makes the initial clone of this repo
 share git objects with another repo in the same manifest via `git clone
 --reference`. Validated for existence, self-reference, and cycles at manifest
-load. `sync` clones the referenced repo first, then the referrer.
+load. `sync` clones the referenced repo first, then the referrer; an uncloned
+target is added to the run when the referrer needs cloning
+(`_add_reference_targets`).
 
 `submodules = true` (optional, default false) makes `sync` and `reset` align
 this child's git submodules after the checkout, via `git submodule sync

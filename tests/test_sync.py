@@ -634,6 +634,121 @@ def test_sync_depth_rebased_away_rev_reports_diagnosis(
     assert orphan[:7] in combined
 
 
+def _rev_count(p: Path, *revs: str) -> int:
+    """Number of commits reachable from `revs` (`--all` for every ref)."""
+    return int(subprocess.run(
+        ["git", "rev-list", "--count", *revs],
+        cwd=p, capture_output=True, text=True, check=True,
+    ).stdout.strip())
+
+
+def _tag_below_tip(make_remote, advance_remote) -> tuple[Path, str]:
+    """A remote whose `v1.0` tag sits two commits below main's tip. Returns
+    (bare, tagged SHA)."""
+    bare = make_remote()
+    tagged = subprocess.run(
+        ["git", "rev-parse", "v1.0^{commit}"], cwd=bare,
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    advance_remote(bare, "second")
+    advance_remote(bare, "third")
+    return bare, tagged
+
+
+def test_sync_depth_tag_rev_clones_only_the_tag(meta_repo, make_remote, advance_remote):
+    """A tag pinned below the branch tip: a shallow clone of the branch holds
+    neither the tag nor the commit. sync clones the tag itself instead, so
+    the clone holds the pinned commit, plus the branch tip at the same depth,
+    fetched so HEAD can attach when the tag is at the tip."""
+    bare, tagged = _tag_below_tip(make_remote, advance_remote)
+    _write_manifest(meta_repo, [("ext", f"file://{bare}", "ext", "main", "v1.0")])
+    assert sync(jobs=2, include_missing=True, depth=1) == 0
+    child = meta_repo / "ext"
+    assert (child / ".git" / "shallow").exists()
+    assert _head(child) == tagged
+    assert _branch(child) == "HEAD"
+    assert _rev_count(child, "HEAD") == 1
+    assert _rev_count(child, "--all") == 2  # the tag and the main tip
+
+
+def test_sync_depth_tag_rev_at_branch_tip_attaches(meta_repo, make_remote):
+    """A tag pinned at the branch tip attaches HEAD to the branch on the
+    first --depth sync, as it does without --depth. The clone of the tag
+    has no origin/main until sync fetches the branch tip."""
+    bare = make_remote()  # v1.0 sits at main's tip
+    _write_manifest(meta_repo, [("ext", f"file://{bare}", "ext", "main", "v1.0")])
+    assert sync(jobs=2, include_missing=True, depth=1) == 0
+    child = meta_repo / "ext"
+    assert (child / ".git" / "shallow").exists()
+    assert _branch(child) == "main"
+    assert _head(child) == _remote_sha(bare, "main")
+
+
+def test_sync_depth_tag_rev_resync_stays_shallow(meta_repo, make_remote, advance_remote):
+    """Re-syncing a shallow tag clone with --depth keeps it shallow. The
+    re-sync starts tracking the manifest branch, so its tip is fetched too,
+    at the same depth; nothing between the tag and the tip is."""
+    bare, tagged = _tag_below_tip(make_remote, advance_remote)
+    _write_manifest(meta_repo, [("ext", f"file://{bare}", "ext", "main", "v1.0")])
+    assert sync(jobs=2, include_missing=True, depth=1) == 0
+    assert sync(jobs=2, depth=1) == 0
+    child = meta_repo / "ext"
+    assert _head(child) == tagged
+    assert _rev_count(child, "HEAD") == 1
+    assert _rev_count(child, "--all") == 2  # the tag and the main tip
+
+
+def test_sync_depth_branch_rev_off_manifest_branch(meta_repo, make_remote, advance_remote):
+    """A `rev` naming a branch other than the manifest `branch` resolves
+    under --depth: the shallow clone is of that branch."""
+    bare = make_remote()
+    side = _push_branch(bare, "side")
+    advance_remote(bare, "main-moves-on")
+    _write_manifest(meta_repo, [("ext", f"file://{bare}", "ext", "main", "side")])
+    assert sync(jobs=2, include_missing=True, depth=1) == 0
+    assert _head(meta_repo / "ext") == side
+    assert _rev_count(meta_repo / "ext", "HEAD") == 1
+    assert _rev_count(meta_repo / "ext", "--all") == 2  # side and the main tip
+
+
+def test_sync_depth_sha_below_window_fetches_at_depth(meta_repo, make_remote, advance_remote):
+    """The fallback fetch of a SHA below the --depth window keeps to the run's
+    depth instead of pulling the pinned commit's whole history."""
+    bare = make_remote()
+    advance_remote(bare, "second")
+    deep = advance_remote(bare, "third")  # pinned, then buried
+    advance_remote(bare, "fourth")
+    advance_remote(bare, "fifth")
+    _write_manifest(meta_repo, [("ext", f"file://{bare}", "ext", "main", deep)])
+    assert sync(jobs=2, include_missing=True, depth=1) == 0
+    child = meta_repo / "ext"
+    assert _head(child) == deep
+    assert _rev_count(child, "HEAD") == 1  # not the 3 commits behind `deep`
+
+    # A re-sync with --depth keeps it there.
+    assert sync(jobs=2, depth=1) == 0
+    assert _head(child) == deep
+    assert _rev_count(child, "HEAD") == 1
+
+
+def test_sync_without_depth_tag_rev_uses_reference(meta_repo, make_remote, advance_remote):
+    """Without --depth, a tag-pinned repo with a manifest `reference` clones
+    as before: full history, sharing objects with the referenced clone."""
+    bare, tagged = _tag_below_tip(make_remote, advance_remote)
+    a_bare = make_remote("a")
+    (meta_repo / ".repotool.toml").write_text(
+        f'\n[[repo]]\nname = "a"\nurl = "{a_bare}"\npath = "a"\nbranch = "main"\nrev = "main"\n'
+        f'\n[[repo]]\nname = "b"\nurl = "file://{bare}"\npath = "b"\nbranch = "main"\n'
+        f'rev = "v1.0"\nreference = "a"\n'
+    )
+    assert sync(names=["b"], jobs=2) == 0
+    child = meta_repo / "b"
+    assert _head(child) == tagged
+    assert not (child / ".git" / "shallow").exists()
+    assert (child / ".git" / "objects" / "info" / "alternates").exists()
+    assert _rev_count(child, "--all") == 3
+
+
 def test_sync_depth_skips_manifest_reference(meta_repo, make_remote):
     """When --depth is set, the manifest `reference` clause is ignored (shallow
     and alternates don't mix)."""
@@ -700,6 +815,62 @@ def test_sync_manifest_reference_uses_existing_clone(meta_repo, make_remote):
     assert sync(names=["b"], jobs=2) == 0
     alternates = meta_repo / "b" / ".git" / "objects" / "info" / "alternates"
     assert alternates.exists()
+
+
+def _write_reference_chain(meta_repo, make_remote, url_prefix=""):
+    """Manifest a <- b <- c: b references a, c references b."""
+    bares = {n: make_remote(n) for n in ("a", "b", "c")}
+    body = ""
+    for n, ref in (("a", None), ("b", "a"), ("c", "b")):
+        body += (f'\n[[repo]]\nname = "{n}"\nurl = "{url_prefix}{bares[n]}"\n'
+                 f'path = "{n}"\nbranch = "main"\nrev = "main"\n')
+        if ref:
+            body += f'reference = "{ref}"\n'
+    (meta_repo / ".repotool.toml").write_text(body)
+
+
+def test_sync_manifest_reference_clones_missing_target(meta_repo, make_remote, capsys):
+    """Naming only the referrer clones its uncloned reference target first
+    (transitively), instead of failing with git's `reference repository ...
+    is not a local repository`."""
+    _write_reference_chain(meta_repo, make_remote)
+    assert sync(names=["c"], jobs=2) == 0
+    out = capsys.readouterr().out
+    assert "Syncing 3 repo(s)" in out
+    assert "also cloning b (reference of c)" in out
+    assert "also cloning a (reference of b)" in out
+    for n, ref in (("b", "a"), ("c", "b")):
+        alternates = meta_repo / n / ".git" / "objects" / "info" / "alternates"
+        assert str((meta_repo / ref / ".git" / "objects").resolve()) in alternates.read_text()
+
+
+def test_sync_manifest_reference_target_not_added_when_referrer_cloned(
+    meta_repo, make_remote, capsys,
+):
+    """An already-cloned referrer doesn't need its reference: syncing it must
+    not clone the target."""
+    _write_reference_chain(meta_repo, make_remote)
+    b_url = (meta_repo / ".repotool.toml").read_text().split('url = "')[2].split('"')[0]
+    subprocess.run(["git", "clone", b_url, str(meta_repo / "b")],
+                   check=True, capture_output=True)
+    assert sync(names=["b"], jobs=2) == 0
+    assert "also cloning" not in capsys.readouterr().out
+    assert not (meta_repo / "a").exists()
+
+
+def test_sync_manifest_reference_target_failed(meta_repo, make_remote, capsys):
+    """When the reference target's clone fails, its referrers fail with a
+    clear message rather than git's raw --reference error."""
+    _write_reference_chain(meta_repo, make_remote)
+    text = (meta_repo / ".repotool.toml").read_text()
+    a_url = text.split('url = "', 1)[1].split('"', 1)[0]
+    (meta_repo / ".repotool.toml").write_text(text.replace(a_url, a_url + "-missing", 1))
+    assert sync(names=["c"], jobs=2) == 1
+    cap = capsys.readouterr()
+    assert "not cloned: reference 'a' failed to sync" in cap.out
+    assert "not cloned: reference 'b' failed to sync" in cap.out
+    assert "not a local repository" not in cap.out + cap.err
+    assert "sync failed for 3 of 3 repo(s)" in cap.err
 
 
 def test_reference_clone_across_worktrees(meta_repo, make_remote, tmp_path_factory, monkeypatch):

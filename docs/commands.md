@@ -39,9 +39,11 @@ else, which sync never moves.
 
 If the checkout fails because the pinned commit isn't in the clone (below a
 `--depth` window, or moved deeper by an upstream rebase), sync fetches it by
-name and retries. When that fails too, the commit is no longer reachable from
-any ref on the remote, and sync reports it as likely rebased away so the
-manifest can be updated.
+name and checks it out detached. In a shallow clone that fetch keeps to the
+run's `--depth`, so it doesn't pull the pinned commit's whole history. When
+the fetch fails too, the commit is no longer reachable from any ref on the
+remote, and sync reports it as likely rebased away so the manifest can be
+updated.
 
 Children with `submodules = true` have their submodules aligned after the
 checkout; see [Optional keys](manifest.md#optional-keys).
@@ -54,9 +56,14 @@ Flags:
 - `-a`, `--all` — include manifest entries that aren't cloned yet, cloning
   them.
 - `--depth N` — pass `--depth N` (and `--branch <branch>`) to `git clone`, for
-  shallow clones in CI. Applies only to repos cloned by this run, and disables
-  `reference` and automatic object sharing for the run, since shallow clones
-  and alternates don't mix. Can't be combined with `--reference`.
+  shallow clones in CI. When `rev` is a tag, or a branch other than `branch`,
+  the clone is of `--branch <rev>` instead, so it holds just the pinned commit
+  rather than a branch tip the pin sits below; sync then fetches the `branch`
+  tip at the same depth, so a pin at the tip attaches to `branch`. A repo that's already a shallow
+  clone keeps its fetches to the same depth; an existing full clone is never
+  made shallow. Disables `reference` and automatic object sharing for the run,
+  since shallow clones and alternates don't mix. Can't be combined with
+  `--reference`.
 - `--https` — rewrite every repo URL to `https://` for this run (in memory;
   the manifest on disk is untouched). For CI runners without SSH keys.
   Handles `git@host:path`, `ssh://`, `git://` and `http://` URLs.
@@ -321,6 +328,7 @@ $ rt bump --json --log-limit 1 linux | jq
     {
       "name": "linux",
       "path": "linux",
+      "manifest": ".repotool/linux.toml",
       "branch": "master",
       "status": "updated",
       "old": "0c986d800710e5fe667ac24ad522cfb7f9ef64d2",
@@ -338,6 +346,12 @@ $ rt bump --json --log-limit 1 linux | jq
 }
 ```
 
+- `manifest` — the manifest file the repo's `[[repo]]` entry lives in, as a
+  path relative to the meta-repo root (`.repotool.toml` or a
+  `.repotool/*.toml` file); that's the file bump rewrites for it. It's present
+  for every `status`, so the file was changed only when `status` is `updated`
+  and `dry_run` is false; under `--dry-run` it's the file that would be
+  rewritten.
 - `status` — `updated` | `up-to-date` | `diverged` | `skipped` | `failed`.
 - `old` — the manifest `rev` as written (may be a tag or branch name); `old_sha`
   is it resolved, or `null` when it couldn't be. `new` is always a 40-hex SHA

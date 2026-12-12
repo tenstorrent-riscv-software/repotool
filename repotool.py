@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from dataclasses import replace as _dc_replace
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 __version__ = "0.2.1.dev0"
 
@@ -557,19 +558,30 @@ def _sync_one(
     return result
 
 
-def _fetch_missing_rev(target: Path, rev: str) -> bool:
+def _fetch_missing_rev(repo: Repo, target: Path, depth: int | None) -> bool:
     """Checking out the pinned `rev` failed because the object isn't present
-    locally — common with `--depth` (the SHA sits outside the shallow window),
-    or after an upstream rebase moved it deeper in history. Fetch the rev
-    directly by name: git delivers it as long as it is still reachable from
+    locally — common with `--depth` (the SHA or tag sits outside the shallow
+    window), or after an upstream rebase moved it deeper in history. Fetch the
+    rev directly by name: git delivers it as long as it is still reachable from
     *some* ref on the server (the same branch deeper down, or a different
     branch/tag it was rebased onto), even into a shallow clone. Returns True
     if the rev is now checked out. Returns False when the object is genuinely
     gone (unreachable from every remote ref — a rebase/force-push orphaned it),
-    which no fetch can recover."""
-    if _run_git(["fetch", "origin", rev], cwd=target).returncode != 0:
+    which no fetch can recover.
+
+    The fetch keeps a shallow clone at the run's `--depth`; without it, git
+    would pull the rev's entire history. A fetch by name only records
+    FETCH_HEAD (no tag or branch ref is created), so check that out, detached,
+    rather than the rev's name."""
+    rev = repo.rev
+    fetch = _fetch_args(repo, depth=_shallow_depth(target, depth), ref=rev)
+    if _run_git(fetch, cwd=target).returncode != 0:
         return False
-    return _run_git(["checkout", rev], cwd=target).returncode == 0
+    if _run_git(["checkout", "--detach", "FETCH_HEAD"], cwd=target).returncode != 0:
+        return False
+    if _FULL_SHA_RE.match(rev):
+        return _safe_rev_parse(target, "HEAD") == rev.lower()
+    return True
 
 
 def _rebased_away_detail(rev: str) -> str:
@@ -578,18 +590,40 @@ def _rebased_away_detail(rev: str) -> str:
             f"'rt snapshot' or pin a current rev")
 
 
-def _fetch_args(repo: Repo) -> list[str]:
-    """The superproject `git fetch origin` args. For a submodule-bearing repo,
-    add `--no-recurse-submodules`: git's default on-demand recursion would try
-    to fetch newly-referenced submodule commits *during this fetch*, using the
-    submodule's currently-configured (possibly stale) URL — which fails when an
-    incoming commit repoints the submodule at a new remote. Submodule fetching
-    is instead left to `_update_submodules`, which runs `submodule sync` first
-    so it uses the corrected URL."""
-    args = ["fetch", "origin"]
+def _fetch_args(
+    repo: Repo, *, depth: int | None = None, ref: str | None = None,
+) -> list[str]:
+    """The superproject `git fetch [--depth N] origin [<ref>]` args. For a
+    submodule-bearing repo, add `--no-recurse-submodules`: git's default
+    on-demand recursion would try to fetch newly-referenced submodule commits
+    *during this fetch*, using the submodule's currently-configured (possibly
+    stale) URL — which fails when an incoming commit repoints the submodule at
+    a new remote. Submodule fetching is instead left to `_update_submodules`,
+    which runs `submodule sync` first so it uses the corrected URL.
+
+    Callers pass `depth` only for a clone that's already shallow (see
+    `_shallow_depth`)."""
+    args = ["fetch"]
     if repo.submodules:
         args.append("--no-recurse-submodules")
+    if depth is not None:
+        args += ["--depth", str(depth)]
+    args.append("origin")
+    if ref is not None:
+        args.append(ref)
     return args
+
+
+def _shallow_depth(target: Path, depth: int | None) -> int | None:
+    """The `--depth` to fetch with in an existing clone: the run's `--depth`
+    if the clone is already shallow, else None. A plain fetch into a shallow
+    clone can pull far more history than the run asked for, so keep it to the
+    run's depth. Only for a clone that's already shallow: like the clone
+    itself, --depth must never truncate the history of an existing full
+    clone."""
+    if depth is not None and _is_shallow(target):
+        return depth
+    return None
 
 
 def _update_submodules(target: Path, *, depth: int | None = None, force: bool = False) -> None:
@@ -621,14 +655,17 @@ def _sync_clone(
 ) -> SyncResult:
     target.parent.mkdir(parents=True, exist_ok=True)
     clone_args: list[str] = ["clone"]
+    clone_branch = repo.branch
     if depth is not None:
+        clone_branch = _shallow_clone_branch(repo, override)
         # Shallow clones and --reference / alternates are mutually
         # antagonistic (alternates undermine the point of shallow). When
         # --depth is in effect, ignore both manifest references and
-        # peer auto-discovery. Also pin the clone to `repo.branch`: a
-        # plain shallow clone fetches only the default branch's history,
-        # so a pinned `rev` on any other branch would be unreachable.
-        clone_args += ["--depth", str(depth), "--branch", repo.branch]
+        # peer auto-discovery. Also pass --branch: a plain shallow clone
+        # fetches only the default branch's history, so a pinned `rev` on
+        # any other branch would be unreachable. That's `repo.branch`, or
+        # the rev itself when it's a tag (see _shallow_clone_branch).
+        clone_args += ["--depth", str(depth), "--branch", clone_branch]
     elif reference is not None:
         # User-supplied reference. Use strict --reference so the clone fails
         # loudly if the path isn't a valid repo.
@@ -642,6 +679,8 @@ def _sync_clone(
         _check_git(clone_args)
     except GitError as e:
         return SyncResult(repo, "failed", detail=f"clone: {e.error_line}", ok=False)
+    if clone_branch != repo.branch:
+        _fetch_branch_tip(repo, target, depth)
     if override is not None:
         fail = _checkout_override(repo, target, override, depth)
         if fail:
@@ -653,7 +692,7 @@ def _sync_clone(
         except GitError as e:
             # The rev isn't in what we cloned. With --depth the pinned SHA can
             # sit outside the shallow window; try to fetch it directly first.
-            if not (repo.rev and _fetch_missing_rev(target, repo.rev)):
+            if not (repo.rev and _fetch_missing_rev(repo, target, depth)):
                 detail = (_rebased_away_detail(repo.rev) if repo.rev
                           else f"clone OK; checkout {checkout_ref}: {e.error_line}")
                 return SyncResult(repo, "failed", detail=detail, ok=False)
@@ -677,6 +716,42 @@ def _sync_clone(
         head = _safe_rev_parse(target, "HEAD")
         detail = f"cloned @ {head[:7] if head else '?'} ({repo.branch}, unpinned)"
     return SyncResult(repo, "cloned", detail=detail)
+
+
+def _shallow_clone_branch(repo: Repo, override: RevOverride | None) -> str:
+    """The `--branch` for a `--depth` clone of `repo`.
+
+    Normally `repo.branch`. But when the pinned `rev` is a tag (or a branch
+    other than `repo.branch`), a shallow clone of `repo.branch` holds only
+    that branch's tip: the tag isn't fetched, and the pinned commit usually
+    sits below the shallow window. `git clone --branch` accepts tags, so
+    clone the rev itself instead — the clone then holds exactly the pinned
+    commit. One `ls-remote` decides whether the remote has a tag or branch of
+    that name; for a SHA rev (which `--branch` can't take), or when the
+    lookup fails, fall back to `repo.branch` and let the checkout fallback
+    fetch the rev. An override is fetched separately (`_checkout_override`),
+    so it doesn't affect the clone."""
+    rev = repo.rev
+    if override is not None or not rev or rev == repo.branch or _FULL_SHA_RE.match(rev):
+        return repo.branch
+    res = _run_git(
+        ["ls-remote", "--exit-code", repo.url, f"refs/tags/{rev}", f"refs/heads/{rev}"],
+    )
+    return rev if res.returncode == 0 else repo.branch
+
+
+def _fetch_branch_tip(repo: Repo, target: Path, depth: int | None) -> None:
+    """Fetch origin/<repo.branch> into a `--depth` clone of another ref.
+
+    A clone of `--branch <rev>` (see `_shallow_clone_branch`) is single-branch
+    and has no origin/<repo.branch>, so `_attach_to_branch_if_at_tip` can't
+    tell that a tag pinned at the branch tip is at the tip, and the first sync
+    would leave HEAD detached where a full clone attaches it. Track the
+    branch and fetch its tip at the run's depth; that's the state a re-sync
+    reaches anyway. Best effort: on failure the clone is still usable, just
+    detached, and the next sync's fetch tries again."""
+    _ensure_branch_tracked(target, repo.branch)
+    _run_git(_fetch_args(repo, depth=depth, ref=repo.branch), cwd=target)
 
 
 def _ensure_branch_tracked(target: Path, branch: str) -> None:
@@ -726,7 +801,7 @@ def _sync_existing(
 
     _ensure_branch_tracked(target, repo.branch)
     try:
-        _check_git(_fetch_args(repo), cwd=target)
+        _check_git(_fetch_args(repo, depth=_shallow_depth(target, depth)), cwd=target)
     except GitError as e:
         return SyncResult(repo, "failed", detail=f"fetch: {e.error_line}",
                           warning=warning, ok=False)
@@ -741,7 +816,7 @@ def _sync_existing(
         except GitError as e:
             # An upstream rebase can move the pinned SHA out of the fetched
             # history; try to fetch it directly before failing.
-            if not (repo.rev and _fetch_missing_rev(target, repo.rev)):
+            if not (repo.rev and _fetch_missing_rev(repo, target, depth)):
                 detail = (_rebased_away_detail(repo.rev) if repo.rev
                           else f"checkout {checkout_ref}: {e.error_line}")
                 return SyncResult(repo, "failed", detail=detail,
@@ -852,11 +927,18 @@ class RevOverride:
     source: str  # where it came from: "--rev" or "RT_REVS"
 
 
-def _parse_rev_entries(texts: Sequence[str], source: str) -> list[tuple[str, str]]:
+class RevEntry(NamedTuple):
+    """One parsed `NAME=REF` rev override entry, not yet resolved against
+    the manifest."""
+    name: str
+    ref: str
+
+
+def _parse_rev_entries(texts: Sequence[str], source: str) -> list[RevEntry]:
     """Split `NAME=REF` entries out of `texts`. Each text may hold several
     entries separated by whitespace and/or commas. Validates syntax only; the
     names are resolved against the manifest by the caller."""
-    entries: list[tuple[str, str]] = []
+    entries: list[RevEntry] = []
     for text in texts:
         for item in re.split(r"[\s,]+", text.strip()):
             if not item:
@@ -876,7 +958,7 @@ def _parse_rev_entries(texts: Sequence[str], source: str) -> list[tuple[str, str
                     f"abbreviated SHA; give the full 40-character SHA (remotes "
                     f"can't resolve short SHAs)"
                 )
-            entries.append((name, ref))
+            entries.append(RevEntry(name=name, ref=ref))
     return entries
 
 
@@ -949,18 +1031,8 @@ def _checkout_override(
     name existing. HEAD is left detached: an override is ephemeral, so this
     never creates or attaches a local branch."""
     ref = override.ref
-    args = ["fetch"]
-    if repo.submodules:
-        args.append("--no-recurse-submodules")
-    if depth is not None and _is_shallow(target):
-        # A plain fetch into a shallow clone can pull far more history than
-        # the run asked for; keep it to the same depth as the clone. Only for
-        # a clone that's already shallow: like the clone itself, --depth must
-        # never truncate the history of an existing full clone.
-        args += ["--depth", str(depth)]
-    args += ["origin", ref]
     try:
-        _check_git(args, cwd=target)
+        _check_git(_fetch_args(repo, depth=_shallow_depth(target, depth), ref=ref), cwd=target)
     except GitError as e:
         return f"fetch override {ref}: {_strip_fatal(e.error_line)}"
     try:
@@ -1091,6 +1163,43 @@ def _compute_sync_waves(repos: tuple[Repo, ...]) -> list[list[Repo]]:
     return [[r for r in repos if wave_for[r.name] == w] for w in range(max_wave + 1)]
 
 
+class AddedReference(NamedTuple):
+    """A reference target pulled into a sync because `referrer` needs it."""
+    target: Repo
+    referrer: Repo
+
+
+def _add_reference_targets(
+    repos: tuple[Repo, ...], all_repos: tuple[Repo, ...], root: Path,
+) -> tuple[tuple[Repo, ...], list[AddedReference]]:
+    """Pull uncloned manifest `reference` targets into the sync set.
+
+    A repo about to be cloned with a manifest `reference` needs its target on
+    disk first (the clone uses strict `--reference`). When that target is
+    neither cloned nor in `repos`, add it so the wave ordering clones it
+    first, instead of failing the referrer with git's `reference repository
+    ... is not a local repository`. Applied transitively. Returns the widened
+    set (manifest order) and an AddedReference for each target added.
+    """
+    by_name = {r.name: r for r in all_repos}
+    wanted = {r.name for r in repos}
+    added: list[AddedReference] = []
+    pending = [r for r in repos if not (root / r.path).exists()]
+    while pending:
+        r = pending.pop(0)
+        if not r.reference or r.reference in wanted:
+            continue
+        target = by_name[r.reference]
+        if (root / target.path / ".git").exists():
+            continue
+        wanted.add(target.name)
+        added.append(AddedReference(target=target, referrer=r))
+        pending.append(target)
+    if not added:
+        return repos, added
+    return tuple(r for r in all_repos if r.name in wanted), added
+
+
 def sync(
     *,
     names: list[str] | None = None,
@@ -1114,13 +1223,18 @@ def sync(
         raise RepoToolError("--depth must be a positive integer")
     if depth is not None and reference is not None:
         raise RepoToolError("--depth and --reference are mutually exclusive")
-    if https:
-        repos = tuple(_dc_replace(r, url=_to_https(r.url)) for r in repos)
     if not repos:
         raise RepoToolError(
             f"no repos to sync — none of the {len(all_repos)} manifest entries "
             f"are cloned yet; pass --all to clone them"
         )
+    # The manifest `reference` is only used when neither --depth nor
+    # --reference overrides it (see `_sync_clone` / `ref_for`).
+    added_refs: list[AddedReference] = []
+    if depth is None and reference is None:
+        repos, added_refs = _add_reference_targets(repos, all_repos, root)
+    if https:
+        repos = tuple(_dc_replace(r, url=_to_https(r.url)) for r in repos)
     overrides = _collect_rev_overrides(
         all_repos, revs, os.environ.get(REV_OVERRIDE_ENV, ""),
         {r.name for r in repos},
@@ -1135,6 +1249,11 @@ def sync(
             f"pass --all to include){RESET}"
         )
     emit(f"{COLORS['bold']}Syncing {len(repos)} repo(s)…{RESET}{suffix}")
+    for added in added_refs:
+        emit(
+            f"{COLORS['dim']}also cloning {added.target.name} "
+            f"(reference of {added.referrer.name}){RESET}"
+        )
     if overrides:
         shown = ", ".join(
             f"{r.name}={_display_ref(overrides[r.name].ref)} ({overrides[r.name].source})"
@@ -1151,32 +1270,55 @@ def sync(
             return None
         return root / by_name[r.reference].path
 
+    def report(r: SyncResult) -> None:
+        results.append(r)
+        if r.verbose_log:
+            emit(f"{COLORS['bold']}{r.repo.name}:{RESET}")
+            for line in r.verbose_log:
+                emit(line)
+        color = "red" if not r.ok else ("yellow" if r.label == "switched" else "green")
+        emit(f"  {COLORS[color]}{r.repo.name:<{name_w}}{RESET}  {r.detail}")
+        if r.warning:
+            emit_warn(f"{r.repo.name}: {r.warning}")
+
+    def blocked_by_failed_reference(r: Repo) -> bool:
+        """A clone whose manifest `reference` target failed earlier would
+        only fail with git's opaque `not a local repository` error."""
+        return (
+            reference is None and depth is None and bool(r.reference)
+            and r.reference in failed_refs
+            and not (root / r.path).exists()
+        )
+
     results: list[SyncResult] = []
+    failed_refs: set[str] = set()
     interrupted = False
     waves = _compute_sync_waves(repos)
     for wave in waves:
         if interrupted:
             break
+        failed_refs = {r.repo.name for r in results if not r.ok}
+        runnable = []
+        for r in wave:
+            if blocked_by_failed_reference(r):
+                report(SyncResult(
+                    r, "failed",
+                    detail=f"not cloned: reference {r.reference!r} failed to sync",
+                    ok=False,
+                ))
+            else:
+                runnable.append(r)
         with ThreadPoolExecutor(max_workers=max(1, jobs)) as executor:
             futures = {
                 executor.submit(
                     _sync_one, r, root, name_w, verbose, ref_for(r), depth,
                     overrides.get(r.name),
                 ): r
-                for r in wave
+                for r in runnable
             }
             try:
                 for future in as_completed(futures):
-                    r = future.result()
-                    results.append(r)
-                    if r.verbose_log:
-                        emit(f"{COLORS['bold']}{r.repo.name}:{RESET}")
-                        for line in r.verbose_log:
-                            emit(line)
-                    color = "red" if not r.ok else ("yellow" if r.label == "switched" else "green")
-                    emit(f"  {COLORS[color]}{r.repo.name:<{name_w}}{RESET}  {r.detail}")
-                    if r.warning:
-                        emit_warn(f"{r.repo.name}: {r.warning}")
+                    report(future.result())
             except KeyboardInterrupt:
                 emit(f"{COLORS['yellow']}Interrupted. Waiting for in-flight git operations to finish...{RESET}", err=True)
                 executor.shutdown(cancel_futures=True)
@@ -1209,20 +1351,45 @@ def sync(
 
 # --- Status --------------------------------------------------------------
 
-_StatusRow = tuple[str, str, str, str, str, str, str]
+class StatusRow(NamedTuple):
+    """One row of the `status` table, in column order."""
+    name: str
+    branch: str        # manifest branch
+    rev: str           # manifest rev
+    current: str       # HEAD, short SHA
+    vs_manifest: str   # HEAD vs manifest rev
+    vs_upstream: str   # HEAD vs origin/<branch>
+    status: str        # working-tree state, see _state_cell
 
 
-def _status_one(repo: Repo, root: Path) -> _StatusRow:
-    """Return one status row: (name, branch, rev, current, manifest, upstream, dirty)."""
+_STATUS_HEADERS = StatusRow(
+    name="Repository",
+    branch="Manifest\nBranch",
+    rev="Manifest\nRev",
+    current="Current\nRev",
+    vs_manifest="vs\nManifest",
+    vs_upstream="vs\nUpstream",
+    status="Status",
+)
+
+
+def _status_one(repo: Repo, root: Path) -> StatusRow:
+    """Return the status row for one manifest repo."""
     target = root / repo.path
     branch_cell = repo.branch
     rev_cell = _short(repo.rev) if repo.rev else f"{COLORS['dim']}(unpinned){RESET}"
     if not target.exists():
-        return (repo.name, branch_cell, rev_cell,
-                f"{COLORS['dim']}(not synced){RESET}", "-", "-", "-")
+        return StatusRow(
+            name=repo.name, branch=branch_cell, rev=rev_cell,
+            current=f"{COLORS['dim']}(not synced){RESET}",
+            vs_manifest="-", vs_upstream="-", status="-",
+        )
     if not (target / ".git").exists():
-        return (repo.name, branch_cell, rev_cell,
-                f"{COLORS['red']}(not a repo){RESET}", "-", "-", "-")
+        return StatusRow(
+            name=repo.name, branch=branch_cell, rev=rev_cell,
+            current=f"{COLORS['red']}(not a repo){RESET}",
+            vs_manifest="-", vs_upstream="-", status="-",
+        )
 
     head_sha = _safe_rev_parse(target, "HEAD")
     current = head_sha[:7] if head_sha else "?"
@@ -1233,7 +1400,11 @@ def _status_one(repo: Repo, root: Path) -> _StatusRow:
         manifest_cell = f"{COLORS['dim']}unpinned{RESET}"
     upstream = _upstream_status(target, repo, head_sha)
 
-    return (repo.name, branch_cell, rev_cell, current, manifest_cell, upstream, _state_cell(target))
+    return StatusRow(
+        name=repo.name, branch=branch_cell, rev=rev_cell, current=current,
+        vs_manifest=manifest_cell, vs_upstream=upstream,
+        status=_state_cell(target),
+    )
 
 
 def _has_local_only_branches(target: Path) -> bool:
@@ -1280,11 +1451,14 @@ def _state_cell(target: Path) -> str:
     return f"{COLORS['green']}clean{RESET}"
 
 
-def _status_meta(root: Path) -> _StatusRow:
+def _status_meta(root: Path) -> StatusRow:
     """Status row for the meta-repo itself (no manifest fields, no manifest/upstream)."""
     head_sha = _safe_rev_parse(root, "HEAD")
     current = head_sha[:7] if head_sha else "?"
-    return ("meta", "", "", current, "", "", _state_cell(root))
+    return StatusRow(
+        name="meta", branch="", rev="", current=current,
+        vs_manifest="", vs_upstream="", status=_state_cell(root),
+    )
 
 
 def _manifest_status(target: Path, rev: str, head_sha: str, name: str = "") -> str:
@@ -1367,22 +1541,11 @@ def status(*, names: list[str] | None = None) -> int:
     repos = _filter_repos(all_repos, names)
     focused = bool(names)
 
-    rows: list[_StatusRow] = []
+    rows: list[StatusRow] = []
     if not focused:
         rows.append(_status_meta(root))
     rows += [_status_one(r, root) for r in repos]
-    _render_table(
-        headers=[
-            "Repository",
-            "Manifest\nBranch",
-            "Manifest\nRev",
-            "Current\nRev",
-            "vs\nManifest",
-            "vs\nUpstream",
-            "Status",
-        ],
-        rows=rows,
-    )
+    _render_table(headers=list(_STATUS_HEADERS), rows=rows)
 
     if not focused:
         declared = {r.path for r in all_repos}
@@ -1426,7 +1589,13 @@ def _reset_one(
     return result
 
 
-def _submodules_ahead(target: Path, target_sha: str) -> list[tuple[str, int]]:
+class SubmoduleAhead(NamedTuple):
+    """A submodule with `commits` local commits not on its pinned SHA."""
+    path: str
+    commits: int
+
+
+def _submodules_ahead(target: Path, target_sha: str) -> list[SubmoduleAhead]:
     """For each initialized submodule, count commits on its current HEAD that
     aren't reachable from the SHA the target superproject commit (`target_sha`)
     pins for it. A forced `submodule update` would orphan those commits, so
@@ -1438,7 +1607,7 @@ def _submodules_ahead(target: Path, target_sha: str) -> list[tuple[str, int]]:
     res = _run_git(["submodule", "status"], cwd=target)
     if res.returncode != 0:
         return []
-    ahead: list[tuple[str, int]] = []
+    ahead: list[SubmoduleAhead] = []
     for line in res.stdout.splitlines():
         # Status char: ' ' in sync, '+' checked-out differs, 'U' conflicts,
         # '-' not initialized (nothing local to lose — skip).
@@ -1464,7 +1633,7 @@ def _submodules_ahead(target: Path, target_sha: str) -> list[tuple[str, int]]:
         except ValueError:
             continue
         if n > 0:
-            ahead.append((subpath, n))
+            ahead.append(SubmoduleAhead(path=subpath, commits=n))
     return ahead
 
 
@@ -1543,7 +1712,7 @@ def _reset_one_inner(repo: Repo, root: Path, force: bool) -> ResetResult:
         if repo.submodules:
             sub_ahead = _submodules_ahead(target, target_sha)
             if sub_ahead:
-                listed = ", ".join(f"{p} (+{n})" for p, n in sub_ahead)
+                listed = ", ".join(f"{s.path} (+{s.commits})" for s in sub_ahead)
                 return ResetResult(
                     repo, "skipped",
                     detail=f"submodule(s) have commits not on the pinned rev: "
@@ -2103,6 +2272,14 @@ def _rewrite_manifest_keys(
     manifest_path.write_text("".join(out))
 
 
+def _manifest_file(repo: Repo) -> str:
+    """The manifest file holding `repo`'s [[repo]] entry, as a POSIX path
+    relative to the meta-repo root. `load_manifest` always sets
+    `Repo.source`; a Repo built without one is taken to come from
+    `.repotool.toml`."""
+    return repo.source or MANIFEST_NAME
+
+
 def _apply_manifest_updates(
     root: Path, all_repos: tuple[Repo, ...], updates_by_name: dict[str, dict[str, str]],
 ) -> int:
@@ -2115,7 +2292,7 @@ def _apply_manifest_updates(
     per_source: dict[str, dict[int, dict[str, str]]] = {}
     seen_in_source: dict[str, int] = {}
     for repo in all_repos:
-        source = repo.source or MANIFEST_NAME
+        source = _manifest_file(repo)
         index = seen_in_source.get(source, 0)
         seen_in_source[source] = index + 1
         changes = updates_by_name.get(repo.name)
@@ -2226,6 +2403,12 @@ _UNPINNED_NOTE = "no manifest rev pinned; log unavailable"
 _ADVANCE_GUARD_REASONS = frozenset({"ahead", "local-branch-ahead"})
 
 
+class CommitEntry(NamedTuple):
+    """One line of a commit log: full SHA and subject."""
+    sha: str
+    subject: str
+
+
 @dataclass
 class BumpResult:
     repo: Repo
@@ -2236,7 +2419,7 @@ class BumpResult:
     old_sha: str = ""   # ... resolved, when it resolves locally
     new_rev: str = ""   # origin/<branch> tip
     count: int | None = None
-    log: list[tuple[str, str]] = field(default_factory=list)
+    log: list[CommitEntry] = field(default_factory=list)
     truncated: int = 0
     note: str = ""
     verbose_log: list[str] = field(default_factory=list)
@@ -2259,7 +2442,7 @@ def _resolve_pin(target: Path, rev: str) -> str:
 
 def _commit_log(
     target: Path, old_sha: str, new_sha: str, limit: int,
-) -> tuple[list[tuple[str, str]], int, int | None]:
+) -> tuple[list[CommitEntry], int, int | None]:
     """(log entries, commits not listed, total count) for `old_sha..new_sha`.
     `limit` 0 means unlimited. Count is None when git can't produce it."""
     rng = f"{old_sha}..{new_sha}"
@@ -2276,13 +2459,13 @@ def _commit_log(
         args.append(f"--max-count={limit}")
     args.append(rng)
     res = _run_git(args, cwd=target)
-    entries: list[tuple[str, str]] = []
+    entries: list[CommitEntry] = []
     if res.returncode == 0:
         for line in res.stdout.splitlines():
             if not line:
                 continue
             sha, _, subject = line.partition("\t")
-            entries.append((sha, subject))
+            entries.append(CommitEntry(sha=sha, subject=subject))
     truncated = max(0, (count if count is not None else len(entries)) - len(entries))
     return entries, truncated, count
 
@@ -2369,7 +2552,7 @@ def _bump_one_inner(
     if old_sha and old_sha == tip:
         label = "up-to-date"
         count: int | None = 0
-        log: list[tuple[str, str]] = []
+        log: list[CommitEntry] = []
         truncated = 0
     else:
         label = "updated"
@@ -2423,8 +2606,8 @@ def _emit_bump(r: BumpResult, name_w: int, *, dry_run: bool) -> None:
     emit(f"  {COLORS[color]}{r.repo.name:<{name_w}}{RESET}  {_bump_row(r, dry_run=dry_run)}")
     if r.note:
         emit(f"      {COLORS['dim']}{r.note}{RESET}")
-    for sha, subject in r.log:
-        emit(f"      {sha[:7]}  {subject}")
+    for e in r.log:
+        emit(f"      {e.sha[:7]}  {e.subject}")
     if r.truncated:
         emit(f"      {COLORS['dim']}… and {r.truncated} more{RESET}")
 
@@ -2443,6 +2626,7 @@ def _bump_json(
                 {
                     "name": r.repo.name,
                     "path": r.repo.path,
+                    "manifest": _manifest_file(r.repo),
                     "branch": r.repo.branch,
                     "status": r.label,
                     "old": r.old_rev or None,
@@ -2452,7 +2636,7 @@ def _bump_json(
                     "detail": r.detail or None,
                     "note": r.note or None,
                     "truncated": r.truncated,
-                    "log": [{"sha": sha, "subject": subject} for sha, subject in r.log],
+                    "log": [{"sha": e.sha, "subject": e.subject} for e in r.log],
                 }
                 for r in results
             ],
@@ -2774,7 +2958,7 @@ def _show_changes_one(repo: Repo, root: Path, name_w: int, shortlog: bool = Fals
         emit(f"  {label}  {COLORS['green']}in-sync at {head_sha[:7]}{RESET}")
         return
 
-    behind, ahead = _ahead_behind(target, rev_sha)
+    ahead, behind = _ahead_behind(target, rev_sha)
     parts = []
     if ahead:
         parts.append(f"{ahead} ahead")
@@ -2804,18 +2988,25 @@ def _show_changes_one(repo: Repo, root: Path, name_w: int, shortlog: bool = Fals
         emit(f"      {sign} {sha}  {COLORS['dim']}{author}{RESET}  {subject}")
 
 
-def _ahead_behind(target: Path, rev_sha: str) -> tuple[int, int]:
-    """(behind, ahead) commit counts of HEAD relative to `rev_sha`."""
+class AheadBehind(NamedTuple):
+    """Commit counts of HEAD relative to another rev."""
+    ahead: int
+    behind: int
+
+
+def _ahead_behind(target: Path, rev_sha: str) -> AheadBehind:
+    """Commit counts of HEAD relative to `rev_sha`; zero on any failure."""
     res = _run_git(
         ["rev-list", "--left-right", "--count", f"{rev_sha}...HEAD"], cwd=target,
     )
     if res.returncode != 0:
-        return (0, 0)
+        return AheadBehind(ahead=0, behind=0)
     try:
+        # --left-right prints the left side (<rev>, i.e. behind) first.
         behind, ahead = (int(n) for n in res.stdout.split())
     except ValueError:
-        return (0, 0)
-    return (behind, ahead)
+        return AheadBehind(ahead=0, behind=0)
+    return AheadBehind(ahead=ahead, behind=behind)
 
 
 def _emit_shortlog(target: Path, tag: str, rev_range: str, *, show_label: bool) -> None:
@@ -2872,8 +3063,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_sync.add_argument("-v", "--verbose", action="store_true", help="print full git output per repo")
     sp_sync.add_argument("--reference", metavar="PATH", help="pass --reference PATH to git clone (single-repo sync only)")
     sp_sync.add_argument("--depth", type=int, metavar="N",
-                         help="pass --depth N to git clone for shallow clones "
-                              "(CI use; first-clone only, disables --reference / alternates)")
+                         help="pass --depth N to git clone for shallow clones, and keep "
+                              "already-shallow clones at that depth (CI use; never truncates "
+                              "a full clone; disables --reference / alternates)")
     sp_sync.add_argument("--https", action="store_true",
                          help="rewrite all repo URLs to https:// (CI use when SSH keys aren't installed)")
     sp_sync.add_argument("--rev", action="append", default=[], metavar="NAME=REF",
@@ -2997,7 +3189,13 @@ def _subparsers_action(
     raise RuntimeError("parser has no subparsers")
 
 
-def _manifest_repo_candidates(pos_words: list[str]) -> list[tuple[str, str]]:
+class Completion(NamedTuple):
+    """A completion candidate: the value, and help text ('' for none)."""
+    value: str
+    help: str = ""
+
+
+def _manifest_repo_candidates(pos_words: list[str]) -> list[Completion]:
     """Repo name and path candidates for completion; empty on any failure.
 
     Paths are accepted by `_filter_repos` as repo identifiers, so offer them
@@ -3009,31 +3207,30 @@ def _manifest_repo_candidates(pos_words: list[str]) -> list[tuple[str, str]]:
     except Exception:  # noqa: BLE001 - completion must never break the shell
         return []
     taken = {w.rstrip("/") for w in pos_words}
-    out: list[tuple[str, str]] = []
+    out: list[Completion] = []
     for r in repos:
         if r.name in taken or r.path in taken:
             continue
-        out.append((r.name, ""))
+        out.append(Completion(r.name))
         if r.path != r.name:
-            out.append((r.path, ""))
+            out.append(Completion(r.path))
     return out
 
 
-def _option_completions(p: argparse.ArgumentParser) -> list[tuple[str, str]]:
+def _option_completions(p: argparse.ArgumentParser) -> list[Completion]:
     return [
-        (s, a.help or "")
+        Completion(s, a.help or "")
         for a in p._actions
         if a.option_strings and a.help != argparse.SUPPRESS
         for s in a.option_strings
     ]
 
 
-def _completion_candidates(words: list[str]) -> tuple[list[tuple[str, str]], bool]:
+def _completion_candidates(words: list[str]) -> tuple[list[Completion], bool]:
     """Candidates for the last word in `words` (the program name excluded).
 
-    Returns (candidates, want_files): candidates as (value, help) pairs not
-    yet filtered by the current prefix; want_files asks the shell to complete
-    filenames instead.
+    Returns (candidates, want_files): candidates not yet filtered by the
+    current prefix; want_files asks the shell to complete filenames instead.
     """
     parser = _build_parser()
     sub = _subparsers_action(parser)
@@ -3050,7 +3247,8 @@ def _completion_candidates(words: list[str]) -> tuple[list[tuple[str, str]], boo
             id(sub.choices[ca.dest]): ca.help or "" for ca in sub._choices_actions
         }
         return [
-            (name, help_by_parser.get(id(sp), "")) for name, sp in sub.choices.items()
+            Completion(name, help_by_parser.get(id(sp), ""))
+            for name, sp in sub.choices.items()
         ], False
 
     sp = sub.choices[cmd]
@@ -3060,7 +3258,7 @@ def _completion_candidates(words: list[str]) -> tuple[list[tuple[str, str]], boo
     prev = options.get(prior[-1])
     if prev is not None and prev.nargs != 0:
         if prev.choices is not None:
-            return [(str(c), "") for c in prev.choices], False
+            return [Completion(str(c)) for c in prev.choices], False
         if prev.metavar == "PATH":
             return [], True
         return [], False  # e.g. --jobs N: nothing sensible to offer
@@ -3088,7 +3286,7 @@ def _completion_candidates(words: list[str]) -> tuple[list[tuple[str, str]], boo
     if action.choices is not None:
         if pos_words:  # single-value positional already supplied
             return [], False
-        return [(str(c), "") for c in action.choices], False
+        return [Completion(str(c)) for c in action.choices], False
     if action.dest == "names":
         return _manifest_repo_candidates(pos_words), False
     return [], False
@@ -3104,9 +3302,9 @@ def _complete(argv: list[str]) -> int:
         candidates, want_files = _completion_candidates(words)
     except Exception:  # noqa: BLE001 - completion must never break the shell
         return 0
-    for value, help_text in candidates:
-        if value.startswith(words[-1]):
-            emit(f"{value}\t{help_text}" if help_text else value)
+    for c in candidates:
+        if c.value.startswith(words[-1]):
+            emit(f"{c.value}\t{c.help}" if c.help else c.value)
     if want_files:
         emit(":file")
     return 0
