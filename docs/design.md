@@ -63,7 +63,12 @@ depends on it.
 - **Manifest `reference` is strict.** A `reference = "<other>"` clone uses
   `git clone --reference`, not `--reference-if-able`: the manifest author
   declared the relationship, so a missing referenced clone is an error, not a
-  silent fallback. `sync` clones in waves so referenced repos land first.
+  silent fallback. `sync` clones in waves so referenced repos land first, and
+  pulls an uncloned reference target into the run when a repo that needs it is
+  being cloned (`rt sync <referrer>` clones the target too) — the dependency is
+  declared, so the user shouldn't have to spell it out. A referrer whose target
+  failed to clone fails with that diagnosis instead of git's opaque `--reference`
+  error.
 - **Submodules are opt-in per repo** (`submodules = true`), so children that
   don't use them don't pay the recursion cost.
 

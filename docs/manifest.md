@@ -38,7 +38,9 @@ remote tip) but `snapshot` will replace it with a real SHA.
 
 - **`reference = "<other-repo-name>"`** — the initial clone of this repo shares
   git objects with another repo in the same manifest, via `git clone
-  --reference`. `sync` orders clones so the referenced repo lands first.
+  --reference`. `sync` orders clones so the referenced repo lands first; if
+  the referenced repo isn't cloned and wasn't selected, `sync` clones it too
+  (only when this repo itself needs cloning).
   Validated at load time for existence, self-reference, and cycles. Suppressed
   by `--depth` (shallow clones and alternates don't mix). This is the explicit,
   strict form of the automatic object sharing described under

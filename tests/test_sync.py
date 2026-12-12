@@ -702,6 +702,62 @@ def test_sync_manifest_reference_uses_existing_clone(meta_repo, make_remote):
     assert alternates.exists()
 
 
+def _write_reference_chain(meta_repo, make_remote, url_prefix=""):
+    """Manifest a <- b <- c: b references a, c references b."""
+    bares = {n: make_remote(n) for n in ("a", "b", "c")}
+    body = ""
+    for n, ref in (("a", None), ("b", "a"), ("c", "b")):
+        body += (f'\n[[repo]]\nname = "{n}"\nurl = "{url_prefix}{bares[n]}"\n'
+                 f'path = "{n}"\nbranch = "main"\nrev = "main"\n')
+        if ref:
+            body += f'reference = "{ref}"\n'
+    (meta_repo / ".repotool.toml").write_text(body)
+
+
+def test_sync_manifest_reference_clones_missing_target(meta_repo, make_remote, capsys):
+    """Naming only the referrer clones its uncloned reference target first
+    (transitively), instead of failing with git's `reference repository ...
+    is not a local repository`."""
+    _write_reference_chain(meta_repo, make_remote)
+    assert sync(names=["c"], jobs=2) == 0
+    out = capsys.readouterr().out
+    assert "Syncing 3 repo(s)" in out
+    assert "also cloning b (reference of c)" in out
+    assert "also cloning a (reference of b)" in out
+    for n, ref in (("b", "a"), ("c", "b")):
+        alternates = meta_repo / n / ".git" / "objects" / "info" / "alternates"
+        assert str((meta_repo / ref / ".git" / "objects").resolve()) in alternates.read_text()
+
+
+def test_sync_manifest_reference_target_not_added_when_referrer_cloned(
+    meta_repo, make_remote, capsys,
+):
+    """An already-cloned referrer doesn't need its reference: syncing it must
+    not clone the target."""
+    _write_reference_chain(meta_repo, make_remote)
+    b_url = (meta_repo / ".repotool.toml").read_text().split('url = "')[2].split('"')[0]
+    subprocess.run(["git", "clone", b_url, str(meta_repo / "b")],
+                   check=True, capture_output=True)
+    assert sync(names=["b"], jobs=2) == 0
+    assert "also cloning" not in capsys.readouterr().out
+    assert not (meta_repo / "a").exists()
+
+
+def test_sync_manifest_reference_target_failed(meta_repo, make_remote, capsys):
+    """When the reference target's clone fails, its referrers fail with a
+    clear message rather than git's raw --reference error."""
+    _write_reference_chain(meta_repo, make_remote)
+    text = (meta_repo / ".repotool.toml").read_text()
+    a_url = text.split('url = "', 1)[1].split('"', 1)[0]
+    (meta_repo / ".repotool.toml").write_text(text.replace(a_url, a_url + "-missing", 1))
+    assert sync(names=["c"], jobs=2) == 1
+    cap = capsys.readouterr()
+    assert "not cloned: reference 'a' failed to sync" in cap.out
+    assert "not cloned: reference 'b' failed to sync" in cap.out
+    assert "not a local repository" not in cap.out + cap.err
+    assert "sync failed for 3 of 3 repo(s)" in cap.err
+
+
 def test_reference_clone_across_worktrees(meta_repo, make_remote, tmp_path_factory, monkeypatch):
     """When syncing in a peer worktree, --reference-if-able shares objects."""
     bare = make_remote()
