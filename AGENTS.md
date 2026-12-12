@@ -154,7 +154,9 @@ forms.
   `snapshot`), once, on the main thread after the pool joins. `-n/--dry-run`
   reports without touching clone or manifest; `--json` emits a single document
   (`{dry_run, manifest_updated, repos:[…]}`, repos in manifest order, keys
-  always present, absent values `null`) that **is a compatibility surface parsed
+  always present, absent values `null`; each repo's `manifest` key names the
+  file its entry lives in, via `_manifest_file`, the same lookup the rewrite
+  uses) that **is a compatibility surface parsed
   by CI** — **additive changes only** (new keys), and there is intentionally
   **no `format`/version field**: a marker only buys detection rather than
   migration, and buys nothing when the consumer vendors `repotool.py` next to

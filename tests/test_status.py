@@ -94,15 +94,15 @@ def test_status_one_aligned_branch(meta_repo, make_remote):
     _write_manifest(meta_repo, [("ext", str(bare), "ext", "main")])
     sync(jobs=2, include_missing=True)
     repo = _mkrepo(bare)
-    name, branch_cell, rev_cell, current, drift, upstream, dirty = _status_one(repo, meta_repo)
-    assert name == "ext"
-    assert branch_cell == "main"
-    assert rev_cell == "main"
+    row = _status_one(repo, meta_repo)
+    assert row.name == "ext"
+    assert row.branch == "main"
+    assert row.rev == "main"
     # Current Rev is always a short SHA, never a branch name.
-    assert len(current) == 7
-    assert "in-sync" in drift
-    assert "in-sync" in upstream
-    assert "clean" in dirty
+    assert len(row.current) == 7
+    assert "in-sync" in row.vs_manifest
+    assert "in-sync" in row.vs_upstream
+    assert "clean" in row.status
 
 
 def test_status_one_remote_advanced_shows_behind_in_upstream(meta_repo, make_remote, advance_remote):
@@ -113,11 +113,11 @@ def test_status_one_remote_advanced_shows_behind_in_upstream(meta_repo, make_rem
     advance_remote(bare)
     _git_in(meta_repo / "ext", "fetch", "origin")
     repo = _mkrepo(bare)
-    _, _, _, _, drift, upstream, _ = _status_one(repo, meta_repo)
+    row = _status_one(repo, meta_repo)
     # HEAD still matches manifest rev locally — Manifest reads in-sync.
-    assert "in-sync" in drift
+    assert "in-sync" in row.vs_manifest
     # HEAD is behind origin/main — upstream shows 'N behind'.
-    assert "behind" in upstream
+    assert "behind" in row.vs_upstream
 
 
 def test_status_one_locally_advanced_but_in_sync_with_origin(
@@ -138,9 +138,9 @@ def test_status_one_locally_advanced_but_in_sync_with_origin(
     _git_in(child, "checkout", "-B", "main")
     _git_in(child, "merge", "--ff-only", "origin/main")
     repo = _mkrepo(bare, rev=initial_sha)
-    _, _, _, _, drift, upstream, _ = _status_one(repo, meta_repo)
-    assert "ahead" in drift           # HEAD has moved past rev
-    assert "in-sync" in upstream      # HEAD matches origin/main
+    row = _status_one(repo, meta_repo)
+    assert "ahead" in row.vs_manifest    # HEAD has moved past rev
+    assert "in-sync" in row.vs_upstream  # HEAD matches origin/main
 
 
 def test_status_one_ahead_of_rev(meta_repo, make_remote):
@@ -157,8 +157,8 @@ def test_status_one_ahead_of_rev(meta_repo, make_remote):
     subprocess.run(["git", "add", "."], cwd=child, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "local"], cwd=child, check=True, capture_output=True)
     repo = _mkrepo(bare, rev=initial_sha)
-    _, _, _, _, drift, _, _ = _status_one(repo, meta_repo)
-    assert "ahead" in drift
+    row = _status_one(repo, meta_repo)
+    assert "ahead" in row.vs_manifest
 
 
 def test_status_one_untracked_only(meta_repo, make_remote):
@@ -167,9 +167,9 @@ def test_status_one_untracked_only(meta_repo, make_remote):
     sync(jobs=2, include_missing=True)
     (meta_repo / "ext" / "scratch.txt").write_text("untracked")
     repo = _mkrepo(bare)
-    *_, dirty = _status_one(repo, meta_repo)
-    assert "untracked" in dirty
-    assert "dirty" not in dirty
+    row = _status_one(repo, meta_repo)
+    assert "untracked" in row.status
+    assert "dirty" not in row.status
 
 
 def test_status_one_dirty(meta_repo, make_remote):
@@ -178,9 +178,9 @@ def test_status_one_dirty(meta_repo, make_remote):
     sync(jobs=2, include_missing=True)
     (meta_repo / "ext" / "f.txt").write_text("modified content")
     repo = _mkrepo(bare)
-    *_, dirty = _status_one(repo, meta_repo)
-    assert "dirty" in dirty
-    assert "untracked" not in dirty
+    row = _status_one(repo, meta_repo)
+    assert "dirty" in row.status
+    assert "untracked" not in row.status
 
 
 def test_status_one_dirty_with_untracked_is_dirty(meta_repo, make_remote):
@@ -190,8 +190,8 @@ def test_status_one_dirty_with_untracked_is_dirty(meta_repo, make_remote):
     (meta_repo / "ext" / "f.txt").write_text("modified content")
     (meta_repo / "ext" / "scratch.txt").write_text("untracked")
     repo = _mkrepo(bare)
-    *_, dirty = _status_one(repo, meta_repo)
-    assert "dirty" in dirty
+    row = _status_one(repo, meta_repo)
+    assert "dirty" in row.status
 
 
 def test_status_one_local_branch(meta_repo, make_remote):
@@ -202,8 +202,8 @@ def test_status_one_local_branch(meta_repo, make_remote):
     child = meta_repo / "ext"
     _git_in(child, "branch", "feature")
     repo = _mkrepo(bare)
-    *_, status_cell = _status_one(repo, meta_repo)
-    assert "local branches" in status_cell
+    row = _status_one(repo, meta_repo)
+    assert "local branches" in row.status
 
 
 def test_status_one_dirty_overrides_local_branch(meta_repo, make_remote):
@@ -215,9 +215,9 @@ def test_status_one_dirty_overrides_local_branch(meta_repo, make_remote):
     _git_in(child, "branch", "feature")
     (child / "f.txt").write_text("modified content")
     repo = _mkrepo(bare)
-    *_, status_cell = _status_one(repo, meta_repo)
-    assert "dirty" in status_cell
-    assert "local branches" not in status_cell
+    row = _status_one(repo, meta_repo)
+    assert "dirty" in row.status
+    assert "local branches" not in row.status
 
 
 def test_status_one_untracked_overrides_local_branch(meta_repo, make_remote):
@@ -233,9 +233,9 @@ def test_status_one_untracked_overrides_local_branch(meta_repo, make_remote):
     _git_in(child, "branch", "feature")
     (child / "scratch.txt").write_text("untracked")
     repo = _mkrepo(bare)
-    *_, status_cell = _status_one(repo, meta_repo)
-    assert "untracked" in status_cell
-    assert "local branches" not in status_cell
+    row = _status_one(repo, meta_repo)
+    assert "untracked" in row.status
+    assert "local branches" not in row.status
 
 
 def test_status_unpinned_rev_shows_unpinned(meta_repo, make_remote):
@@ -247,36 +247,36 @@ def test_status_unpinned_rev_shows_unpinned(meta_repo, make_remote):
     )
     sync(jobs=2, include_missing=True)
     repo = Repo(name="ext", url=str(bare), path="ext", branch="main", rev="")
-    _, _, rev_cell, _, drift, _, _ = _status_one(repo, meta_repo)
-    assert "unpinned" in rev_cell
-    assert "unpinned" in drift
+    row = _status_one(repo, meta_repo)
+    assert "unpinned" in row.rev
+    assert "unpinned" in row.vs_manifest
 
 
 def test_status_meta_row_shape(meta_repo):
     """The meta row reports name 'meta', blank manifest fields and statuses,
     and a short SHA in the Current Rev column."""
-    name, branch_cell, rev_cell, current, drift, upstream, _ = _status_meta(meta_repo)
-    assert name == "meta"
-    assert branch_cell == ""
-    assert rev_cell == ""
-    assert len(current) == 7
-    assert drift == ""
-    assert upstream == ""
+    row = _status_meta(meta_repo)
+    assert row.name == "meta"
+    assert row.branch == ""
+    assert row.rev == ""
+    assert len(row.current) == 7
+    assert row.vs_manifest == ""
+    assert row.vs_upstream == ""
 
 
 def test_status_meta_dirty_when_modified(meta_repo):
     (meta_repo / ".gitkeep").write_text("modified")
-    *_, dirty = _status_meta(meta_repo)
-    assert "dirty" in dirty
+    row = _status_meta(meta_repo)
+    assert "dirty" in row.status
 
 
 def test_status_one_missing_dir(meta_repo):
     repo = Repo(name="ext", url="x", path="ext", branch="main", rev="main")
-    _name, _, _, current, drift, upstream, dirty = _status_one(repo, meta_repo)
-    assert "not synced" in current
-    assert drift == "-"
-    assert upstream == "-"
-    assert dirty == "-"
+    row = _status_one(repo, meta_repo)
+    assert "not synced" in row.current
+    assert row.vs_manifest == "-"
+    assert row.vs_upstream == "-"
+    assert row.status == "-"
 
 
 def test_status_one_current_rev_is_always_short_sha(meta_repo, make_remote):
@@ -287,10 +287,10 @@ def test_status_one_current_rev_is_always_short_sha(meta_repo, make_remote):
     _write_manifest(meta_repo, [("ext", str(bare), "ext", "main", "v1.0")])
     sync(jobs=2, include_missing=True)
     repo = _mkrepo(bare, rev="v1.0", branch="main")
-    _, _, _, current, drift, _, _ = _status_one(repo, meta_repo)
-    assert current != "main"
-    assert len(current) == 7
-    assert "in-sync" in drift
+    row = _status_one(repo, meta_repo)
+    assert row.current != "main"
+    assert len(row.current) == 7
+    assert "in-sync" in row.vs_manifest
 
 
 def test_manifest_status_unknown_when_rev_unresolvable(tmp_path):
